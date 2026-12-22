@@ -4,6 +4,7 @@ import { inTx, type Sql } from "../db";
 import { audit } from "../core/events";
 import { requireRole, canSeeCost, type Ctx } from "../core/auth";
 import { HttpError, toMilli } from "../qty";
+import { holderOfUnit } from "./issues";
 
 const isUuid = (s: unknown) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 export const ACTIVE = ["new", "used", "needs_repair", "in_repair", "broken"];
@@ -50,6 +51,8 @@ export async function checkDraftUnits(tx: Sql, ctx: Ctx, type: string, item: { i
       if (!u || u.item_id !== item.id) throw new HttpError(400, "unknown_unit", `Единица не найдена: ${ref}`);
       if (!ACTIVE.includes(u.condition)) throw new HttpError(409, "unit_gone", `${u.inv_no} уже списана или возвращена`);
       if (u.warehouse_id !== warehouseFrom) throw new HttpError(409, "unit_elsewhere", `${u.inv_no} не на этом складе`);
+      const [iss] = await tx`select i.number from wh.issue_lines l join wh.issues i on i.id = l.issue_id where l.unit_id = ${u.id} and l.closed_at is null`;
+      if (iss) throw new HttpError(409, "unit_issued", `${u.inv_no} выдана (выдача №${iss.number}): сначала примите возврат`);
       if (type !== "transfer") {
         const [r] = await tx`select number from wh.repairs where unit_id = ${u.id} and status in ('open','in_work')`;
         if (r) throw new HttpError(409, "repair_open", `${u.inv_no}: открыта заявка на ремонт №${r.number}, сначала закройте или отмените её`);
@@ -195,7 +198,9 @@ export async function listUnits(sql: Sql, ctx: Ctx, q: URLSearchParams) {
   const rows = await sql`
     select u.id, u.inv_no, u.serial_no, u.condition, u.warehouse_id, w.name as warehouse, w.kind as warehouse_kind, u.cost, u.warranty_until,
       u.photo is not null as has_photo, u.item_id, i.code, i.name, u.note,
-      (select max(e.at) from wh.unit_events e where e.unit_id = u.id) as last_event
+      (select max(e.at) from wh.unit_events e where e.unit_id = u.id) as last_event,
+      (select concat_ws(', ', us.name, s.name) from wh.issue_lines l join wh.issues x on x.id = l.issue_id left join core.users us on us.id = x.user_id
+         left join wh.sites s on s.id = x.site_id where l.unit_id = u.id and l.closed_at is null) as holder
     from wh.units u join core.items i on i.id = u.item_id left join wh.warehouses w on w.id = u.warehouse_id
     where u.tenant_id = ${ctx.tenantId} and u.condition <> 'voided'
       and (${itemId}::uuid is null or u.item_id = ${itemId}::uuid)
@@ -231,6 +236,7 @@ export async function getUnit(sql: Sql, ctx: Ctx, ref: string) {
     attrs: typeof u.attrs === "string" ? JSON.parse(u.attrs) : u.attrs, created_at: u.created_at,
     meter: u.meter == null ? null : Number(u.meter), meter_unit: u.meter_unit,
     open_repair: u.open_repair_id ? { id: u.open_repair_id, number: Number(u.open_repair_number) } : null,
+    holder: await holderOfUnit(sql, u.id),
     ...(seeCost ? { cost: u.cost == null ? null : Number(u.cost) } : {}),
     events: events.map((e: any) => ({ id: String(e.id), at: e.at, kind: e.kind, doc_id: e.doc_id, doc_type: e.doc_type,
       doc_number: e.doc_number == null ? null : Number(e.doc_number), from_condition: e.from_condition, to_condition: e.to_condition,

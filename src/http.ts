@@ -13,6 +13,7 @@ import * as pur from "./wh/purchasing";
 import * as journal from "./wh/journal";
 import * as units from "./wh/units";
 import * as repairs from "./wh/repairs";
+import * as issues from "./wh/issues";
 import appHtmlRaw from "./ui/app.html" with { type: "text" };
 const appHtml = appHtmlRaw as unknown as string;
 import { writeCsv, writeXlsx } from "./core/xlsx";
@@ -126,6 +127,18 @@ r("GET", `${W}/maintenance/plans`, ({ sql, ctx, q }) => repairs.listPlans(sql, c
 r("POST", `${W}/maintenance/plans`, ({ sql, ctx, body }) => repairs.createPlan(sql, ctx, body), 201);
 r("PATCH", `${W}/maintenance/plans/:id`, ({ sql, ctx, body, p }) => repairs.updatePlan(sql, ctx, p[0], body));
 r("GET", `${W}/maintenance/due`, ({ sql, ctx, q }) => repairs.maintenanceDue(sql, ctx, q));
+r("GET", `${W}/sites`, ({ sql, ctx, q }) => issues.listSites(sql, ctx, q));
+r("POST", `${W}/sites`, ({ sql, ctx, body }) => issues.createSite(sql, ctx, body), 201);
+r("PATCH", `${W}/sites/:id`, ({ sql, ctx, body, p }) => issues.updateSite(sql, ctx, p[0], body));
+r("GET", `${W}/issues`, ({ sql, ctx, q }) => issues.listIssues(sql, ctx, q));
+r("GET", `${W}/issues/on-hand`, ({ sql, ctx, q }) => issues.onHand(sql, ctx, q));
+r("GET", `${W}/issues/holders`, ({ sql, ctx }) => issues.holders(sql, ctx));
+r("POST", `${W}/issues`, ({ sql, ctx, body }) => issues.createIssue(sql, ctx, body), 201);
+r("GET", `${W}/issues/:id`, ({ sql, ctx, p }) => issues.getIssue(sql, ctx, p[0]));
+r("POST", `${W}/issues/:id/return`, ({ sql, ctx, body, p }) => issues.returnUnits(sql, ctx, p[0], body));
+r("POST", `${W}/issues/:id/transfer`, ({ sql, ctx, body, p }) => issues.transferIssue(sql, ctx, p[0], body), 201);
+r("POST", `${W}/issues/:id/lost`, ({ sql, ctx, body, p }) => issues.markLost(sql, ctx, p[0], body));
+r("POST", `${W}/issues/:id/ack`, ({ sql, ctx, p }) => issues.ackIssue(sql, ctx, p[0]));
 r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => journal.actions(sql, ctx, q));
 
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));

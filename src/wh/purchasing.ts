@@ -6,6 +6,7 @@ import { HttpError, fromMilli, mulDiv, toMilli } from "../qty";
 import { createDraft, postDoc, resolveItem, getWarehouse } from "./docs";
 import { unitSummary } from "./units";
 import { dashboardCounts } from "./repairs";
+import { dashboardCounts as issueCounts } from "./issues";
 
 const isUuid = (s: unknown) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 const TZ = process.env.ERP_TZ ?? "Asia/Baku";
@@ -170,7 +171,7 @@ export async function dashboard(sql: Sql, ctx: Ctx, q: URLSearchParams) {
       drafts: n(t.drafts), held_sales: n(t.held_sales), in_transit: n(t.in_transit), open_counts: n(t.open_counts),
       open_orders: n(t.open_orders), unmatched_7d: n(t.unmatched_7d), stock_retail: n(t.stock_retail),
       ...(seeCost ? { stock_cost: n(t.stock_cost) } : {}), ...(seeMoney ? { supplier_debt: n(debt.d) } : {}),
-      ...(await dashboardCounts(sql, ctx, wid)),
+      ...(await dashboardCounts(sql, ctx, wid)), ...(await issueCounts(sql, ctx)),
     },
     days: days.map((d: any) => ({ day: dateOnly(d.day), checks: n(d.checks),
       ...(seeCost ? { received: n(d.received), sold_cost: n(d.sold_cost), written_off: n(d.written_off) } : {}),

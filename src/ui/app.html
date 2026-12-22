@@ -267,6 +267,7 @@ const ICONS = {
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   units: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z",
+  issues: "M16 3h5v5M21 3l-7 7M8 21H3v-5M3 21l7-7M14 21h7v-7M3 3h7v7",
   repairs: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
@@ -282,12 +283,12 @@ function icon(name) {
 }
 const PAGES = [
   ["home", "Главная", "cashier", "Работа"], ["stock", "Остатки", "cashier"], ["items", "Товары", "cashier"],
-  ["units", "Техника и инструмент", "cashier"], ["repairs", "Ремонт и ТО", "cashier"], ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
+  ["units", "Техника и инструмент", "cashier"], ["issues", "Выдача и возврат", "cashier"], ["repairs", "Ремонт и ТО", "cashier"], ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
   ["journal", "Журнал движений", "cashier"],
   ["partners", "Поставщики и долги", "manager", "Деньги"], ["reports", "Отчёты", "cashier", "Анализ"],
   ["catalog", "Справочники", "storekeeper", "Настройки"], ["import", "Загрузка из Excel", "manager"], ["users", "Сотрудники", "owner"],
 ];
-const PARENT = { repair: "repairs", newrepair: "repairs", unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
+const PARENT = { issue: "issues", newissue: "issues", repair: "repairs", newrepair: "repairs", unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
 function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 window.addEventListener("hashchange", route);
@@ -328,7 +329,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "Загрузка…"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    journal: journalView, units: unitsView, unit: unitView, repairs: repairsView, repair: repairView, newrepair: newRepairView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, units: unitsView, unit: unitView, repairs: repairsView, repair: repairView, newrepair: newRepairView, issues: issuesView, issue: issueView, newissue: newIssueView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -376,6 +377,8 @@ async function homeView() {
       t.unmatched_7d && ["Строки чеков без товара (7 дней)", t.unmatched_7d, "bad", "#docs"], t.open_counts && ["Идёт инвентаризация", t.open_counts, "", "#counts"],
       t.late_repairs && ["Ремонт дольше срока", t.late_repairs, "bad", "#repairs"], t.maint_overdue && ["Пора на ТО (срок прошёл)", t.maint_overdue, "warn", "#repairs/due"],
       t.open_repairs && ["Открытые заявки на ремонт и ТО", t.open_repairs, "", "#repairs"],
+      t.issued_overdue && [can("storekeeper") ? "Техника не возвращена в срок" : "Ваша техника: срок возврата прошёл", t.issued_overdue, "bad", "#issues"],
+      t.issued_to_ack && ["Подтвердите получение техники", t.issued_to_ack, "warn", "#issues"],
     ].filter(Boolean);
     const series = boss ? [{ key: "revenue", label: "Выручка", color: "#1f6feb", money: true }, { key: "sold_cost", label: "Себестоимость продаж", color: "#9db9e6", money: true }, { key: "written_off", label: "Списано", color: "#e5484d", money: true }]
       : money_ ? [{ key: "received", label: "Принято", color: "#30a46c", money: true }, { key: "sold_cost", label: "Продано по себестоимости", color: "#1f6feb", money: true }, { key: "written_off", label: "Списано", color: "#e5484d", money: true }]
@@ -555,11 +558,11 @@ async function unitsView(itemCode) {
     const rows = await get("/api/wh/v1/units?" + q);
     const all = cond.value === "active" ? rows : await get("/api/wh/v1/units?condition=active" + (wh.value ? "&warehouse_id=" + wh.value : "") + (qIn.value.trim() ? "&q=" + encodeURIComponent(qIn.value.trim()) : ""));
     const cnt = (c) => all.filter((u) => u.condition === c).length;
-    tiles.replaceChildren(tile("Всего в работе", all.length), tile("Можно выдать", cnt("new") + cnt("used"), { tone: "ok" }), tile("Требует ремонта", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
+    tiles.replaceChildren(tile("Всего в работе", all.length), tile("Можно выдать", all.filter((u) => ["new", "used"].includes(u.condition) && !u.holder).length, { tone: "ok" }), tile("Выдано", all.filter((u) => u.holder).length, { href: "#issues" }), tile("Требует ремонта", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
       tile("В ремонте", cnt("in_repair"), { tone: cnt("in_repair") ? "warn" : "" }), tile("Нерабочее", cnt("broken"), { tone: cnt("broken") ? "bad" : "" }));
     out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Номер"), h("th", {}, "Что"), h("th", {}, "Где"), h("th", {}, "Состояние"), ME.can_see_cost ? h("th", { class: "n" }, "Стоимость") : null),
       rows.map((u) => h("tr", { class: "click", onclick: () => go("#unit/" + encodeURIComponent(u.inv_no)) }, h("td", {}, h("b", {}, u.inv_no), u.serial_no ? h("div", { class: "muted small" }, "s/n " + u.serial_no) : null),
-        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "в пути") : (u.warehouse || "—")), h("td", {}, ctag(u.condition)),
+        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "в пути") : (u.warehouse || "—"), u.holder ? h("div", { class: "small" }, "у: " + u.holder) : null), h("td", {}, ctag(u.condition)),
         ME.can_see_cost ? h("td", { class: "n" }, u.cost != null ? money(u.cost) : "") : null))))
       : h("div", { class: "empty" }, "Единиц не найдено. Они появляются при приёмке товара с учётом по единицам."));
   }
@@ -570,7 +573,7 @@ async function unitsView(itemCode) {
     h("div", { class: "card" }, h("div", { class: "row" }, field("Поиск", qIn), field("Склад", wh), field("Состояние", cond))), h("div", { class: "card" }, out)];
 }
 const EV = { created: "Поступила", moved: "Перемещена", condition: "Смена состояния", written_off: "Списана", returned: "Возвращена поставщику", cancelled: "Отмена документа", edited: "Изменены данные",
-  repair: "Ремонт и ТО", meter: "Счётчик" };
+  repair: "Ремонт и ТО", meter: "Счётчик", issued: "Выдана", back: "Возвращена на склад", lost: "Утеряна" };
 async function unitView(ref) {
   const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref));
   const active = ACTIVE_COND.includes(u.condition);
@@ -585,6 +588,11 @@ async function unitView(ref) {
       ...Object.entries(u.attrs || {}).map(([k, v]) => [k, String(v)]), u.note && ["Заметка", u.note]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
   const blocks = [];
   if (u.open_repair) blocks.push(h("div", { class: "msg warn" }, "Открыта заявка ", h("a", { href: "#repair/" + u.open_repair.id }, "№" + u.open_repair.number)));
+  if (u.holder) blocks.push(h("div", { class: "msg " + (u.holder.overdue ? "bad" : "ok") }, "Выдана: ", [u.holder.user, u.holder.site && "объект " + u.holder.site].filter(Boolean).join(", "),
+    " · с " + date(u.holder.issued_at), u.holder.due_back ? " · вернуть до " + date(u.holder.due_back) : "", u.holder.ack_at ? " · получение подтверждено" : "", " · ",
+    h("a", { href: "#issue/" + u.holder.issue_id }, "выдача №" + u.holder.number)));
+  else if (["new", "used"].includes(u.condition) && !u.open_repair && !u.in_transit && can("storekeeper"))
+    blocks.push(h("div", { class: "actions" }, h("button", { class: "b p", onclick: () => go("#newissue/" + encodeURIComponent(u.inv_no)) }, "Выдать сотруднику или на объект")));
   if (active && can("storekeeper")) {
     blocks.push(h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("b", {}, "Ремонт и ТО"), h("span", { style: "flex:1" }),
       u.open_repair ? null : h("button", { class: "b p", onclick: () => go("#newrepair/" + encodeURIComponent(u.inv_no)) }, "Заявка на ремонт")),
@@ -814,6 +822,157 @@ async function repairView(id) {
         await post("/api/wh/v1/repairs/" + r.id + "/cancel", { reason: why.value.trim() }); toast("Заявка отменена"); route(); }) }, "Отменить"))));
   }
   return [ph(rkind(r) + " №" + r.number, h("button", { class: "b", onclick: () => go("#repairs") }, "Все заявки")), h("div", { class: "split" }, h("div", {}, info), h("div", {}, blocks, parts))];
+}
+
+// ---------- выдача и возврат ----------
+const holderName = (x) => [x.user, x.site && "объект " + x.site].filter(Boolean).join(", ");
+const CLOSE = { returned: "Возвращена", transferred: "Передана дальше", lost: "Утеряна" };
+async function issuesView(tab) {
+  const [t0, arg] = (tab || "").split("/");
+  const boss = can("storekeeper");
+  tab = boss && ["holders", "list", "sites"].includes(t0) ? t0 : "hand";
+  const bar = boss ? h("div", { class: "seg", style: "margin-bottom:12px" }, [["hand", "На руках", "#issues"], ["holders", "Кто что держит", "#issues/holders"],
+    ["list", "Все выдачи", "#issues/list"], ["sites", "Объекты", "#issues/sites"]].map(([k, t, href]) => h("button", { class: tab === k ? "on" : "", onclick: () => go(href) }, t))) : null;
+  const head = ph(boss ? "Выдача и возврат" : "Моя техника", boss ? h("button", { class: "b p", onclick: () => go("#newissue") }, "Выдать") : null);
+  if (tab === "holders") {
+    const rows = await get("/api/wh/v1/issues/holders");
+    return [head, bar, h("div", { class: "card" }, rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Сотрудник"), h("th", {}, "Объект"), h("th", { class: "n" }, "Единиц"),
+      h("th", { class: "n" }, "Просрочено"), h("th", { class: "n" }, "Не подтвердил"), ME.can_see_cost ? h("th", { class: "n" }, "Стоимость") : null, h("th", {}, "С")),
+      rows.map((r) => h("tr", { class: "click", onclick: () => go(r.user_id ? "#issues/user/" + r.user_id : "#issues/site/" + r.site_id) }, h("td", {}, r.user || "—"), h("td", {}, r.site || "—"),
+        h("td", { class: "n" }, r.units), h("td", { class: "n" }, r.overdue ? h("span", { class: "tag bad" }, r.overdue) : "0"), h("td", { class: "n" }, r.not_ack ? h("span", { class: "tag warn" }, r.not_ack) : "0"),
+        ME.can_see_cost ? h("td", { class: "n" }, money(r.cost)) : null, h("td", { class: "small" }, date(r.since))))))
+      : h("div", { class: "empty" }, "Вся техника на складе"))];
+  }
+  if (tab === "list") {
+    const status = h("select", {}, h("option", { value: "open" }, "Открытые"), h("option", { value: "closed" }, "Закрытые"), h("option", { value: "all" }, "Все"));
+    const out = h("div", {});
+    async function draw() {
+      const rows = await get("/api/wh/v1/issues?status=" + status.value);
+      out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "№"), h("th", {}, "Кому"), h("th", {}, "Когда"), h("th", {}, "Вернуть до"), h("th", { class: "n" }, "На руках"), h("th", {}, "")),
+        rows.map((r) => h("tr", { class: "click", onclick: () => go("#issue/" + r.id) }, h("td", {}, h("b", {}, "№" + r.number)), h("td", {}, holderName(r)), h("td", { class: "small" }, dt(r.issued_at)),
+          h("td", {}, r.due_back ? h("span", { class: r.overdue ? "tag bad" : "" }, date(r.due_back)) : "—"), h("td", { class: "n" }, r.on_hand + " из " + r.units),
+          h("td", {}, r.status === "closed" ? h("span", { class: "tag ok" }, "закрыта") : r.ack_at ? h("span", { class: "tag" }, "подтверждено") : h("span", { class: "tag warn" }, "ждёт подтверждения"))))))
+        : h("div", { class: "empty" }, "Выдач нет"));
+    }
+    status.addEventListener("change", () => guard(null, draw)); await draw();
+    return [head, bar, h("div", { class: "card" }, h("div", { class: "row" }, field("Статус", status)), out)];
+  }
+  if (tab === "sites") {
+    const rows = await get("/api/wh/v1/sites?all=1");
+    const name = h("input", { placeholder: "Например: ЖК Seabreeze, корпус 3" }), addr = h("input", { placeholder: "Адрес" });
+    return [head, bar, h("div", { class: "card" }, h("b", {}, "Новый объект"), h("div", { class: "row" }, field("Название объекта", name), field("Адрес", addr)),
+      h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { await post("/api/wh/v1/sites", { name: name.value.trim(), address: addr.value.trim() || null }); cache.sites = null; toast("Объект добавлен"); route(); }) }, "Добавить объект"))),
+      h("div", { class: "card" }, rows.length ? h("table", {}, h("tr", {}, h("th", {}, "Объект"), h("th", {}, "Адрес"), h("th", { class: "n" }, "Техники там"), h("th", {}, "")),
+        rows.map((x) => h("tr", {}, h("td", {}, x.on_site ? h("a", { href: "#issues/site/" + x.id }, x.name) : x.name, x.active ? null : h("span", { class: "tag" }, " закрыт")), h("td", { class: "small" }, x.address || ""),
+          h("td", { class: "n" }, x.on_site), h("td", {}, h("button", { class: "b s", onclick: (e) => guard(e.target, async () => { await api("PATCH", "/api/wh/v1/sites/" + x.id, { active: !x.active }); cache.sites = null; route(); }) }, x.active ? "Закрыть" : "Открыть снова")))))
+        : h("div", { class: "empty" }, "Объектов пока нет"))];
+  }
+  // на руках; для сотрудника — только своё
+  const q = new URLSearchParams();
+  if (t0 === "user" && arg) q.set("user_id", arg); if (t0 === "site" && arg) q.set("site_id", arg);
+  const overdue = h("input", { type: "checkbox" }), out = h("div", {});
+  async function draw() {
+    const qq = new URLSearchParams(q); if (overdue.checked) qq.set("overdue", "1");
+    const rows = await get("/api/wh/v1/issues/on-hand?" + qq);
+    out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Техника"), boss ? h("th", {}, "У кого") : null, h("th", {}, "Выдана"), h("th", {}, "Вернуть до"), h("th", {}, "")),
+      rows.map((r) => h("tr", { class: "click", onclick: () => go("#issue/" + r.issue_id) }, h("td", {}, h("b", {}, r.inv_no), " ", r.name, r.serial_no ? h("div", { class: "muted small" }, "s/n " + r.serial_no) : null),
+        boss ? h("td", {}, holderName(r)) : null, h("td", { class: "small" }, date(r.issued_at) + " · №" + r.number), h("td", {}, r.due_back ? h("span", { class: r.overdue ? "tag bad" : "" }, date(r.due_back)) : "—"),
+        h("td", {}, r.ack_at ? null : h("span", { class: "tag warn" }, "не подтверждено"))))))
+      : h("div", { class: "empty" }, boss ? "Сейчас ничего не выдано" : "У вас сейчас нет выданной техники"));
+  }
+  overdue.addEventListener("change", () => guard(null, draw)); await draw();
+  const who = t0 === "user" && arg ? h("div", { class: "msg warn" }, "Показано только то, что числится за сотрудником. Перед увольнением всё из этого списка нужно принять на склад.") : null;
+  return [head, bar, who, h("div", { class: "card" }, h("label", { class: "row", style: "align-items:center;gap:6px" }, overdue, "Только просроченные"), out)];
+}
+async function newIssueView(ref) {
+  const [staff, sites] = await Promise.all([load("staff", "/api/core/v1/staff"), load("sites", "/api/wh/v1/sites")]);
+  const user = h("select", {}, h("option", { value: "" }, "Без сотрудника"), staff.map((x) => h("option", { value: x.id }, x.name)));
+  const site = h("select", {}, h("option", { value: "" }, "Без объекта"), sites.map((x) => h("option", { value: x.id }, x.name)));
+  const due = h("input", { type: "date" }), note = h("input", { placeholder: "Например: демонтаж на 3 этаже" });
+  const chosen = [];
+  const box = h("div", {});
+  const draw = () => box.replaceChildren(chosen.length ? h("table", {}, chosen.map((u, i) => h("tr", {}, h("td", {}, h("b", {}, u.inv_no)), h("td", {}, u.name, u.serial_no ? h("span", { class: "muted small" }, " s/n " + u.serial_no) : null),
+    h("td", { class: "small" }, u.warehouse || ""), h("td", {}, h("button", { class: "b s", onclick: () => { chosen.splice(i, 1); draw(); } }, "Убрать"))))) : h("div", { class: "muted small" }, "Добавьте технику по номеру или из поиска"));
+  const add = (u) => { if (chosen.some((x) => x.id === u.id)) return toast(u.inv_no + " уже в списке");
+    if (!["new", "used"].includes(u.condition)) return toast(u.inv_no + ": в этом состоянии выдавать нельзя"); if (u.holder) return toast(u.inv_no + " уже выдана: " + u.holder);
+    chosen.push(u); draw(); };
+  const qIn = h("input", { type: "search", placeholder: "Инв. номер, серийный номер или название", enterkeyhint: "search" }), found = h("div", {});
+  let timer;
+  async function search() {
+    const term = qIn.value.trim(); if (!term) return found.replaceChildren();
+    const rows = (await get("/api/wh/v1/units?condition=active&q=" + encodeURIComponent(term))).filter((u) => ["new", "used"].includes(u.condition) && !u.holder && !u.in_transit);
+    found.replaceChildren(rows.length ? h("table", {}, rows.slice(0, 20).map((u) => h("tr", {}, h("td", {}, h("b", {}, u.inv_no)), h("td", {}, u.name), h("td", { class: "small" }, u.warehouse || ""),
+      h("td", {}, h("button", { class: "b s", onclick: () => { add(u); qIn.value = ""; found.replaceChildren(); qIn.focus(); } }, "Добавить"))))) : h("div", { class: "muted small" }, "Свободной техники не найдено"));
+    return rows;
+  }
+  qIn.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => guard(null, search), 250); });
+  qIn.addEventListener("keydown", (e) => { if (e.key !== "Enter") return; e.preventDefault(); guard(null, async () => {
+    const term = qIn.value.trim(); const rows = await search() || [];
+    const hit = rows.find((u) => u.inv_no === term || u.serial_no === term) || (rows.length === 1 ? rows[0] : null);
+    if (hit) { add(hit); qIn.value = ""; found.replaceChildren(); } }); });
+  if (ref) { const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref)); add({ ...u, holder: u.holder ? holderName(u.holder) : null }); }
+  draw();
+  const card = h("div", { class: "card" },
+    h("div", { class: "row" }, field("Сотрудник", user), field("Объект", site), field("Вернуть до", due), field("Комментарий", note)),
+    h("b", { style: "display:block;margin-top:10px" }, "Что выдаём"), field("Найти технику", qIn), found, box,
+    h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+      if (!user.value && !site.value) throw new Error("Укажите сотрудника или объект");
+      if (!chosen.length) throw new Error("Добавьте технику");
+      const x = await post("/api/wh/v1/issues", { units: chosen.map((u) => u.id), user_id: user.value || null, site_id: site.value || null, due_back: due.value || null, note: note.value.trim() || null });
+      toast("Выдача №" + x.number + " оформлена"); go("#issue/" + x.id); }) }, "Оформить выдачу")));
+  return [ph("Выдать технику", h("button", { class: "b", onclick: () => go("#issues") }, "На руках")), card];
+}
+async function issueView(id) {
+  const x = await get("/api/wh/v1/issues/" + encodeURIComponent(id));
+  const openLines = x.lines.filter((l) => !l.closed_at);
+  const info = h("div", { class: "card" }, h("table", {}, [
+    ["Кому", holderName(x)], ["Выдана", dt(x.issued_at) + (x.issued_by ? " · выдал " + x.issued_by : "")],
+    ["Вернуть до", x.due_back ? h("span", { class: x.overdue ? "tag bad" : "" }, date(x.due_back) + (x.overdue ? " · просрочено" : "")) : "—"],
+    x.user && ["Получение", x.ack_at ? h("span", { class: "tag ok" }, "подтверждено " + dt(x.ack_at)) : h("span", { class: "tag warn" }, "сотрудник ещё не подтвердил")],
+    x.from_issue_id && ["Передана из", h("a", { href: "#issue/" + x.from_issue_id }, "выдачи №" + x.from_number)], x.note && ["Комментарий", x.note],
+    ["Статус", x.status === "closed" ? h("span", { class: "tag ok" }, "всё возвращено") : openLines.length + " из " + x.lines.length + " на руках"],
+  ].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v)))),
+    x.can_ack ? h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { await post("/api/wh/v1/issues/" + x.id + "/ack"); toast("Получение подтверждено"); route(); }) }, "Подтверждаю получение")) : null);
+  const manage = can("storekeeper") && openLines.length;
+  const rows = x.lines.map((l) => {
+    const r = { l, pick: h("input", { type: "checkbox", checked: true }), cond: h("select", {}, h("option", { value: "" }, "Как было"), h("option", { value: "used" }, "Б/у, исправна"), h("option", { value: "new" }, "Как новая"),
+      h("option", { value: "needs_repair" }, "Требует ремонта"), h("option", { value: "broken" }, "Нерабочая")), note: h("input", { placeholder: "Что заметили при осмотре" }) };
+    return r;
+  });
+  const tbl = h("div", { class: "tw" }, h("table", {}, h("tr", {}, manage ? h("th", {}, "") : null, h("th", {}, "Техника"), h("th", {}, "Сейчас"), manage ? h("th", {}, "Состояние при возврате") : null, manage ? h("th", {}, "Осмотр") : null),
+    rows.map(({ l, pick, cond, note }) => h("tr", {}, manage ? h("td", {}, l.closed_at ? null : pick) : null,
+      h("td", {}, h("a", { href: "#unit/" + encodeURIComponent(l.inv_no) }, l.inv_no), " ", l.name, l.serial_no ? h("div", { class: "muted small" }, "s/n " + l.serial_no) : null),
+      h("td", {}, l.closed_at ? [h("span", { class: "tag " + (l.close_kind === "lost" ? "bad" : "ok") }, CLOSE[l.close_kind]), h("div", { class: "small" }, dt(l.closed_at) + (l.closed_by ? " · " + l.closed_by : "")),
+          l.return_condition ? h("div", { class: "small" }, ctag(l.return_condition)) : null, l.return_note ? h("div", { class: "small" }, l.return_note) : null,
+          l.repair_id ? h("a", { href: "#repair/" + l.repair_id, class: "small" }, "заявка на ремонт №" + l.repair_number) : null, l.next_issue_id ? h("a", { href: "#issue/" + l.next_issue_id, class: "small" }, "новая выдача") : null]
+        : [h("span", { class: "tag warn" }, "на руках"), " ", ctag(l.condition)]),
+      manage ? h("td", {}, l.closed_at ? null : cond) : null, manage ? h("td", {}, l.closed_at ? null : note) : null))));
+  const blocks = [h("div", { class: "card" }, h("b", {}, "Техника"), tbl)];
+  if (manage) {
+    const picked = () => { const p = rows.filter((r) => !r.l.closed_at && r.pick.checked); if (!p.length) throw new Error("Отметьте технику"); return p; };
+    blocks[0].append(h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+      const lines = picked().map((r) => ({ unit: r.l.unit_id, condition: r.cond.value || undefined, note: r.note.value.trim() || undefined }));
+      const res = await post("/api/wh/v1/issues/" + x.id + "/return", { lines });
+      toast("Принято: " + res.returned + (res.repairs.length ? ", открыто заявок на ремонт: " + res.repairs.length : "")); route(); }) }, "Принять возврат отмеченного")));
+    const [staff, sites] = await Promise.all([load("staff", "/api/core/v1/staff"), load("sites", "/api/wh/v1/sites")]);
+    const user = h("select", {}, h("option", { value: "" }, "Без сотрудника"), staff.map((s_) => h("option", { value: s_.id }, s_.name)));
+    const site = h("select", {}, h("option", { value: "" }, "Без объекта"), sites.map((s_) => h("option", { value: s_.id }, s_.name)));
+    const due = h("input", { type: "date", value: x.due_back || "" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "Передать другому, не возвращая на склад"), h("div", { class: "row" }, field("Новый сотрудник", user), field("Новый объект", site), field("Вернуть до", due)),
+      h("div", { class: "actions" }, h("button", { class: "b", onclick: (e) => guard(e.target, async () => {
+        if (!user.value && !site.value) throw new Error("Укажите сотрудника или объект");
+        const n = await post("/api/wh/v1/issues/" + x.id + "/transfer", { units: picked().map((r) => r.l.unit_id), user_id: user.value || null, site_id: site.value || null, due_back: due.value || null });
+        toast("Оформлена выдача №" + n.number); go("#issue/" + n.id); }) }, "Передать отмеченное"))));
+    if (can("manager")) {
+      const why = h("input", { placeholder: "Что случилось" });
+      blocks.push(h("div", { class: "card" }, h("div", { class: "row", style: "align-items:flex-end" }, field("Утеряно", why),
+        h("button", { class: "b d", onclick: (e) => guard(e.target, async () => { if (!why.value.trim()) throw new Error("Опишите, что случилось");
+          if (!confirm("Отметить отмеченную технику утерянной? Её останется списать.")) return;
+          await post("/api/wh/v1/issues/" + x.id + "/lost", { units: picked().map((r) => r.l.unit_id), note: why.value.trim() }); toast("Отмечено. Списать можно из карточки единицы."); route(); }) }, "Отметить утерянным")),
+        h("div", { class: "muted small" }, "Единица останется на остатке склада, пока её не спишут из карточки.")));
+    }
+  }
+  return [ph("Выдача №" + x.number, h("button", { class: "b", onclick: () => go("#issues") }, can("storekeeper") ? "На руках" : "Моя техника")), h("div", { class: "split" }, h("div", {}, info), h("div", {}, blocks))];
 }
 
 // ---------- журнал ----------
@@ -1362,7 +1521,8 @@ async function importView() {
 
 // ---------- сотрудники ----------
 async function usersView() {
-  const list = await get("/api/core/v1/users");
+  const [list, hold] = await Promise.all([get("/api/core/v1/users"), get("/api/wh/v1/issues/holders").catch(() => [])]);
+  const onHand = (id) => hold.filter((x) => x.user_id === id).reduce((a, x) => a + x.units, 0);
   const name = h("input", { required: true }), role = h("select", {}, ["cashier", "storekeeper", "manager", "device", "owner"].map((r) => h("option", { value: r }, ROLE[r])));
   const out = h("div", {});
   const create = form([field("Имя", name), field("Роль", role)], "Добавить и получить токен", async () => {
@@ -1372,7 +1532,8 @@ async function usersView() {
       h("button", { class: "b s", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(r.token); toast("Скопировано"); } catch { tok.select(); } } }, "Копировать"))));
     name.value = ""; cache.users = null; listBox.replaceChildren(table(await get("/api/core/v1/users")));
   });
-  const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "Имя"), h("th", {}, "Роль")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (вы)") : null), h("td", {}, ROLE[u.role] || u.role))));
+  const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "Имя"), h("th", {}, "Техника на руках"), h("th", {}, "Роль")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (вы)") : null),
+    h("td", {}, onHand(u.id) ? h("a", { href: "#issues/user/" + u.id }, onHand(u.id) + " ед.") : "—"), h("td", {}, ROLE[u.role] || u.role))));
   const listBox = h("div", {}, table(list));
   return [ph("Сотрудники"), h("p", { class: "muted small" }, "Кассир видит остатки и принимает перемещения, кладовщик ведёт документы и инвентаризации, управляющий проводит списания и видит маржу. Права проверяет сервер."),
     create, out, h("div", { class: "card" }, listBox)];

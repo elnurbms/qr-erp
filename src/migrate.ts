@@ -6,6 +6,7 @@ import m003 from "../migrations/003_reports.sql" with { type: "text" };
 import m004 from "../migrations/004_purchasing.sql" with { type: "text" };
 import m005 from "../migrations/005_units.sql" with { type: "text" };
 import m006 from "../migrations/006_repairs.sql" with { type: "text" };
+import m007 from "../migrations/007_issues.sql" with { type: "text" };
 
 export const MIGRATIONS: [string, string][] = [
   ["001_core.sql", m001],
@@ -14,6 +15,7 @@ export const MIGRATIONS: [string, string][] = [
   ["004_purchasing.sql", m004],
   ["005_units.sql", m005],
   ["006_repairs.sql", m006],
+  ["007_issues.sql", m007],
 ];
 
 export async function migrate(sql: Sql) {

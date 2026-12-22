@@ -9,7 +9,7 @@ const sql = await freshDb();
 afterAll(() => sql.close());
 
 test("миграции встроены в сборку целиком", () => {
-  expect(MIGRATIONS.map((m) => m[0])).toEqual(["001_core.sql", "002_wh.sql", "003_reports.sql", "004_purchasing.sql", "005_units.sql", "006_repairs.sql"]);
+  expect(MIGRATIONS.map((m) => m[0])).toEqual(["001_core.sql", "002_wh.sql", "003_reports.sql", "004_purchasing.sql", "005_units.sql", "006_repairs.sql", "007_issues.sql"]);
   for (const [, text] of MIGRATIONS) expect(text.length).toBeGreaterThan(100);
 });
 

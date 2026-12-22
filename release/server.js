@@ -299,6 +299,1131 @@ var init_ledger = __esm(() => {
   init_qty();
 });
 
+// src/wh/repairs.ts
+function photoOf(p) {
+  if (p === undefined || p === null)
+    return null;
+  if (typeof p !== "string" || p.length > 400000 || !PHOTO.test(p))
+    throw new HttpError(400, "bad_photo", "\u0424\u043E\u0442\u043E: JPEG, PNG \u0438\u043B\u0438 WebP \u0434\u043E 300 \u041A\u0411");
+  return p;
+}
+function text(v, name, max, required = false) {
+  if (v === undefined || v === null || typeof v === "string" && !v.trim()) {
+    if (required)
+      throw new HttpError(400, "no_" + name, name === "problem" ? "\u041E\u043F\u0438\u0448\u0438\u0442\u0435 \u043D\u0435\u0438\u0441\u043F\u0440\u0430\u0432\u043D\u043E\u0441\u0442\u044C \u0438\u043B\u0438 \u0440\u0430\u0431\u043E\u0442\u0443" : "\u0417\u0430\u043F\u043E\u043B\u043D\u0438\u0442\u0435 \u043F\u043E\u043B\u0435 " + name);
+    return null;
+  }
+  if (typeof v !== "string" || v.length > max)
+    throw new HttpError(400, "bad_" + name, `\u041F\u043E\u043B\u0435 ${name}: \u0442\u0435\u043A\u0441\u0442 \u0434\u043E ${max} \u0437\u043D\u0430\u043A\u043E\u0432`);
+  return v.trim();
+}
+function meterOf(v) {
+  if (v === undefined || v === null || v === "")
+    return null;
+  const s = String(v).trim().replace(",", ".");
+  if (!METER.test(s))
+    throw new HttpError(400, "bad_meter", "\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430: \u0447\u0438\u0441\u043B\u043E, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 1250 \u0438\u043B\u0438 1250.5");
+  return s;
+}
+async function unitFor(tx, tenantId, ref, lock = false) {
+  if (typeof ref !== "string" || !ref)
+    throw new HttpError(400, "no_unit", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D\u0430 \u0435\u0434\u0438\u043D\u0438\u0446\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0438");
+  const [u] = isUuid2(ref) ? lock ? await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref} for update` : await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref}` : lock ? await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref} for update` : await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref}`;
+  if (!u || u.condition === "voided")
+    throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  return u;
+}
+async function nextNumber(tx, tenantId) {
+  const [c] = await tx`insert into core.counters (tenant_id, key, value) values (${tenantId}, 'repair', 1)
+    on conflict (tenant_id, key) do update set value = core.counters.value + 1 returning value`;
+  return Number(c.value);
+}
+async function unitEvent(tx, ctx, unitId, repairId, e) {
+  await tx`insert into wh.unit_events (tenant_id, unit_id, kind, from_condition, to_condition, reason, photo, user_id, repair_id)
+    values (${ctx.tenantId}, ${unitId}, ${e.kind}, ${e.from ?? null}, ${e.to ?? null}, ${e.reason}, ${e.photo ?? null}, ${ctx.userId}, ${repairId})`;
+}
+async function setCondition(tx, ctx, u, repairId, to, reason, photo) {
+  if (u.condition === to) {
+    await unitEvent(tx, ctx, u.id, repairId, { kind: "repair", reason, photo });
+    return;
+  }
+  await tx`update wh.units set condition = ${to} where id = ${u.id}`;
+  await unitEvent(tx, ctx, u.id, repairId, { kind: "repair", from: u.condition, to, reason, photo });
+  u.condition = to;
+}
+async function performerOf(tx, ctx, b) {
+  const performer = b?.performer ?? null;
+  if (performer === null)
+    return { performer: null, master_id: null, partner_id: null };
+  if (!["own", "contractor"].includes(performer))
+    throw new HttpError(400, "bad_performer", "\u041A\u0442\u043E \u0447\u0438\u043D\u0438\u0442: \u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440 \u0438\u043B\u0438 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A");
+  if (performer === "own") {
+    if (b.master_id == null)
+      return { performer, master_id: null, partner_id: null };
+    if (!isUuid2(b.master_id))
+      throw new HttpError(400, "bad_master", "\u041C\u0430\u0441\u0442\u0435\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    const [m] = await tx`select id from core.users where tenant_id = ${ctx.tenantId} and id = ${b.master_id}`;
+    if (!m)
+      throw new HttpError(400, "bad_master", "\u041C\u0430\u0441\u0442\u0435\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    return { performer, master_id: m.id, partner_id: null };
+  }
+  if (!isUuid2(b.partner_id))
+    throw new HttpError(400, "no_partner", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A\u0430");
+  const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
+  if (!p)
+    throw new HttpError(400, "no_partner", "\u041F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  return { performer, master_id: null, partner_id: p.id };
+}
+async function lockRepair(tx, ctx, id) {
+  if (!isUuid2(id))
+    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const [r] = await tx`select * from wh.repairs where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
+  if (!r)
+    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  return r;
+}
+async function openRepairOf(tx, unitId) {
+  const [r] = await tx`select number from wh.repairs where unit_id = ${unitId} and status in ('open','in_work')`;
+  return r ? Number(r.number) : null;
+}
+async function createRepair(sql, ctx, b) {
+  requireRole(ctx, "storekeeper");
+  return inTx(sql, (tx) => createRepairTx(tx, ctx, b));
+}
+async function createRepairTx(tx, ctx, b) {
+  const kind = b?.kind ?? "repair";
+  if (!["repair", "maintenance"].includes(kind))
+    throw new HttpError(400, "bad_kind", "\u0412\u0438\u0434 \u0437\u0430\u044F\u0432\u043A\u0438: \u0440\u0435\u043C\u043E\u043D\u0442 \u0438\u043B\u0438 \u0422\u041E");
+  const photo = photoOf(b?.photo);
+  if (b?.due_on != null && !isDate(b.due_on))
+    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
+  {
+    const u = await unitFor(tx, ctx.tenantId, b?.unit, true);
+    if (!ACTIVE.includes(u.condition))
+      throw new HttpError(409, "unit_gone", `${u.inv_no} \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430`);
+    const busy = await openRepairOf(tx, u.id);
+    if (busy)
+      throw new HttpError(409, "repair_open", `\u041F\u043E ${u.inv_no} \u0443\u0436\u0435 \u043E\u0442\u043A\u0440\u044B\u0442\u0430 \u0437\u0430\u044F\u0432\u043A\u0430 \u2116${busy}`);
+    let plan = null;
+    if (kind === "maintenance") {
+      if (!isUuid2(b?.plan_id))
+        throw new HttpError(400, "no_plan", "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0438\u0434 \u0422\u041E \u0438\u0437 \u0433\u0440\u0430\u0444\u0438\u043A\u0430");
+      [plan] = await tx`select * from wh.maint_plans where tenant_id = ${ctx.tenantId} and id = ${b.plan_id}`;
+      if (!plan || plan.item_id !== u.item_id)
+        throw new HttpError(400, "no_plan", "\u042D\u0442\u043E\u0442 \u0432\u0438\u0434 \u0422\u041E \u043D\u0435 \u043E\u0442\u043D\u043E\u0441\u0438\u0442\u0441\u044F \u043A \u044D\u0442\u043E\u0439 \u0442\u0435\u0445\u043D\u0438\u043A\u0435");
+      if (!plan.active)
+        throw new HttpError(409, "plan_off", "\u042D\u0442\u043E\u0442 \u0432\u0438\u0434 \u0422\u041E \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D");
+    } else if (b?.plan_id != null)
+      throw new HttpError(400, "bad_plan", "\u0413\u0440\u0430\u0444\u0438\u043A \u0422\u041E \u0443\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0443 \u0437\u0430\u044F\u0432\u043A\u0438 \u043D\u0430 \u0422\u041E");
+    const problem = text(b?.problem, "problem", 2000, kind === "repair") ?? plan.name;
+    const who = await performerOf(tx, ctx, b);
+    const [w] = await tx`select (${u.warranty_until}::date >= (now() at time zone ${TZ})::date) as ok`;
+    const number = await nextNumber(tx, ctx.tenantId);
+    const [r] = await tx`insert into wh.repairs (tenant_id, number, unit_id, kind, plan_id, problem, photo, performer, master_id, partner_id, due_on,
+        under_warranty, prev_condition, created_by)
+      values (${ctx.tenantId}, ${number}, ${u.id}, ${kind}, ${plan?.id ?? null}, ${problem}, ${photo}, ${who.performer}, ${who.master_id}, ${who.partner_id},
+        ${b?.due_on ?? null}, ${!!w?.ok}, ${u.condition}, ${ctx.userId}) returning id`;
+    const label = (kind === "repair" ? "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442 \u2116" : "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0422\u041E \u2116") + number + ": " + problem;
+    if (kind === "repair" && !["needs_repair", "in_repair", "broken"].includes(u.condition))
+      await setCondition(tx, ctx, u, r.id, "needs_repair", label, photo);
+    else
+      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label, photo });
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "create",
+      objectType: "repair",
+      objectId: r.id,
+      after: { number, unit: u.inv_no, kind, problem }
+    });
+    return { id: r.id, number, under_warranty: !!w?.ok };
+  }
+}
+async function startRepair(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  if (b?.due_on != null && !isDate(b.due_on))
+    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
+  return inTx(sql, async (tx) => {
+    const r = await lockRepair(tx, ctx, id);
+    if (r.status !== "open")
+      throw new HttpError(409, "bad_status", r.status === "in_work" ? "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435" : "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
+    const who = b?.performer !== undefined ? await performerOf(tx, ctx, b) : { performer: r.performer, master_id: r.master_id, partner_id: r.partner_id };
+    if (!who.performer)
+      throw new HttpError(400, "no_performer", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435, \u043A\u0442\u043E \u0447\u0438\u043D\u0438\u0442: \u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440 \u0438\u043B\u0438 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A");
+    await tx`update wh.repairs set status = 'in_work', started_at = now(), performer = ${who.performer}, master_id = ${who.master_id},
+      partner_id = ${who.partner_id}, due_on = ${b?.due_on ?? day(r.due_on)} where id = ${r.id}`;
+    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
+    const [p] = who.partner_id ? await tx`select name from core.partners where id = ${who.partner_id}` : [null];
+    const [m] = who.master_id ? await tx`select name from core.users where id = ${who.master_id}` : [null];
+    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u0432 \u0440\u0430\u0431\u043E\u0442\u0435: ${p ? "\u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A " + p.name : m ? "\u043C\u0430\u0441\u0442\u0435\u0440 " + m.name : "\u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440"}`;
+    if (r.kind === "repair")
+      await setCondition(tx, ctx, u, r.id, "in_repair", label);
+    else
+      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label });
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "start",
+      objectType: "repair",
+      objectId: r.id,
+      after: { performer: who.performer, partner_id: who.partner_id, master_id: who.master_id }
+    });
+    return { id: r.id, status: "in_work" };
+  });
+}
+async function addParts(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  if (!Array.isArray(b?.lines) || !b.lines.length)
+    throw new HttpError(400, "no_lines", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438");
+  if (b.lines.length > 100)
+    throw new HttpError(400, "too_many_lines", "\u0411\u043E\u043B\u044C\u0448\u0435 100 \u0441\u0442\u0440\u043E\u043A");
+  return inTx(sql, async (tx) => {
+    const r = await lockRepair(tx, ctx, id);
+    if (!OPEN.includes(r.status))
+      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
+    const w = await getWarehouse(tx, ctx.tenantId, b.warehouse_id);
+    if (!w || w.kind === "transit")
+      throw new HttpError(400, "bad_warehouse", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434, \u043E\u0442\u043A\u0443\u0434\u0430 \u0431\u0435\u0440\u0443\u0442\u0441\u044F \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438");
+    for (const l of b.lines) {
+      const ref = l?.item;
+      const [it] = isUuid2(ref) ? await tx`select code, track_units from core.items where tenant_id = ${ctx.tenantId} and id = ${ref}` : await tx`select code, track_units from core.items where tenant_id = ${ctx.tenantId} and code = ${String(ref ?? "")}`;
+      if (it?.track_units)
+        throw new HttpError(400, "part_is_unit", `${it.code}: \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u0441 \u043D\u043E\u043C\u0435\u0440\u0430\u043C\u0438 \u043D\u0435\u043B\u044C\u0437\u044F \u0441\u043F\u0438\u0441\u0430\u0442\u044C \u043A\u0430\u043A \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u044C`);
+    }
+    await tx`insert into wh.reasons (tenant_id, code, name) values (${ctx.tenantId}, 'repair', '\u0417\u0430\u043F\u0447\u0430\u0441\u0442\u0438 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442') on conflict (tenant_id, code) do nothing`;
+    const [u] = await tx`select inv_no from wh.units where id = ${r.unit_id}`;
+    const d = await createDraft(tx, ctx, {
+      type: "write_off",
+      warehouse_from: w.id,
+      reason: "repair",
+      order_ref: `\u0420\u0435\u043C\u043E\u043D\u0442 \u2116${r.number}, ${u.inv_no}`,
+      lines: b.lines.map((l) => ({ item: l.item, qty: l.qty, pack_id: l.pack_id }))
+    });
+    await postDoc(tx, ctx, d.id);
+    await tx`insert into wh.repair_parts (repair_id, doc_id) values (${r.id}, ${d.id})`;
+    return { id: r.id, doc_id: d.id, doc_number: d.number };
+  });
+}
+async function finishRepair(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  const result = text(b?.result, "result", 2000, false);
+  const cond = b?.condition ?? "used";
+  if (!RESULT.includes(cond))
+    throw new HttpError(400, "bad_condition", "\u041F\u043E\u0441\u043B\u0435 \u0440\u0435\u043C\u043E\u043D\u0442\u0430: \u043D\u043E\u0432\u043E\u0435, \u0431/\u0443 \u0438\u043B\u0438 \u043D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435");
+  const labor = b?.labor_cost ?? 0;
+  if (!Number.isSafeInteger(labor) || labor < 0)
+    throw new HttpError(400, "bad_amount", "\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u044B \u2014 \u0446\u0435\u043B\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u0433\u044F\u043F\u0438\u043A\u043E\u0432, \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+  const meter = meterOf(b?.meter);
+  return inTx(sql, async (tx) => {
+    const r = await lockRepair(tx, ctx, id);
+    if (!OPEN.includes(r.status))
+      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
+    if (labor > 0 && r.performer === null)
+      throw new HttpError(400, "no_performer", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435, \u043A\u0442\u043E \u0434\u0435\u043B\u0430\u043B \u0440\u0430\u0431\u043E\u0442\u0443");
+    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
+    if (meter !== null && u.meter !== null && Number(meter) < Number(u.meter))
+      throw new HttpError(400, "meter_back", `\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043F\u0440\u0435\u0436\u043D\u0435\u0433\u043E (${Number(u.meter)})`);
+    await tx`update wh.repairs set status = 'done', finished_at = now(), started_at = coalesce(started_at, now()), labor_cost = ${labor},
+      result = ${result}, result_condition = ${cond}, meter = ${meter} where id = ${r.id}`;
+    if (meter !== null)
+      await tx`update wh.units set meter = ${meter} where id = ${u.id}`;
+    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0430` + (result ? ": " + result : "");
+    const to = r.kind === "maintenance" && b?.condition === undefined && ["new", "used"].includes(u.condition) ? u.condition : cond;
+    await setCondition(tx, ctx, u, r.id, to, label);
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "complete",
+      objectType: "repair",
+      objectId: r.id,
+      after: { condition: to, labor_cost: labor, meter }
+    });
+    return { id: r.id, status: "done", condition: to };
+  });
+}
+async function cancelRepair(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  const reason = text(b?.reason, "reason", 500, true);
+  return inTx(sql, async (tx) => {
+    const r = await lockRepair(tx, ctx, id);
+    if (!OPEN.includes(r.status))
+      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
+    const [parts] = await tx`select count(*)::int as n from wh.repair_parts p join wh.docs d on d.id = p.doc_id where p.repair_id = ${r.id} and d.status = 'posted'`;
+    if (parts.n)
+      throw new HttpError(409, "has_parts", "\u041F\u043E \u0437\u0430\u044F\u0432\u043A\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u044B \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438: \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u0435 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u0438\u043B\u0438 \u0437\u0430\u043A\u0440\u043E\u0439\u0442\u0435 \u0437\u0430\u044F\u0432\u043A\u0443");
+    await tx`update wh.repairs set status = 'cancelled', finished_at = now(), cancel_reason = ${reason} where id = ${r.id}`;
+    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
+    const [manual] = await tx`select 1 from wh.unit_events where unit_id = ${u.id} and kind = 'condition'
+      and id > (select min(id) from wh.unit_events where repair_id = ${r.id})`;
+    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u0430: ${reason}`;
+    if (!manual && ACTIVE.includes(u.condition) && r.prev_condition && ACTIVE.includes(r.prev_condition))
+      await setCondition(tx, ctx, u, r.id, r.prev_condition, label);
+    else
+      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label });
+    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "cancel", objectType: "repair", objectId: r.id, after: { reason } });
+    return { id: r.id, status: "cancelled" };
+  });
+}
+async function updateRepair(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  if (b?.due_on != null && !isDate(b.due_on))
+    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
+  return inTx(sql, async (tx) => {
+    const r = await lockRepair(tx, ctx, id);
+    if (!OPEN.includes(r.status))
+      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
+    const problem = b?.problem !== undefined ? text(b.problem, "problem", 2000, true) : r.problem;
+    const who = b?.performer !== undefined ? await performerOf(tx, ctx, b) : { performer: r.performer, master_id: r.master_id, partner_id: r.partner_id };
+    if (r.status === "in_work" && !who.performer)
+      throw new HttpError(400, "no_performer", "\u0423 \u0437\u0430\u044F\u0432\u043A\u0438 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C");
+    await tx`update wh.repairs set problem = ${problem}, performer = ${who.performer}, master_id = ${who.master_id}, partner_id = ${who.partner_id},
+      due_on = ${b?.due_on !== undefined ? b.due_on : day(r.due_on)} where id = ${r.id}`;
+    return { id: r.id };
+  });
+}
+async function listRepairs(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const status = q.get("status"), unitRef = q.get("unit"), kind = q.get("kind"), partner = q.get("partner_id");
+  if (status && ![...OPEN, "done", "cancelled", "active"].includes(status))
+    throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
+  if (kind && !["repair", "maintenance"].includes(kind))
+    throw new HttpError(400, "bad_kind", "\u0412\u0438\u0434: repair \u0438\u043B\u0438 maintenance");
+  if (partner && !isUuid2(partner))
+    throw new HttpError(400, "bad_partner", "\u041F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  let unitId = null;
+  if (unitRef)
+    unitId = (await unitFor(sql, ctx.tenantId, unitRef)).id;
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select r.id, r.number, r.kind, r.status, r.problem, r.performer, r.due_on, r.under_warranty, r.created_at, r.started_at, r.finished_at,
+      r.labor_cost, r.result_condition, u.id as unit_id, u.inv_no, u.serial_no, u.condition, i.name, i.code,
+      p.name as partner, us.name as master, mp.name as plan, ${costSql(sql)} as parts_cost,
+      (r.due_on is not null and r.status in ('open','in_work') and r.due_on < (now() at time zone ${TZ})::date) as overdue
+    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
+      left join core.partners p on p.id = r.partner_id left join core.users us on us.id = r.master_id left join wh.maint_plans mp on mp.id = r.plan_id
+    where r.tenant_id = ${ctx.tenantId}
+      and (${status}::text is null or (${status}::text = 'active' and r.status in ('open','in_work')) or r.status = ${status}::text)
+      and (${kind}::text is null or r.kind = ${kind}::text)
+      and (${unitId}::uuid is null or r.unit_id = ${unitId}::uuid)
+      and (${partner}::uuid is null or r.partner_id = ${partner}::uuid)
+    order by (r.status in ('open','in_work')) desc, r.number desc limit 500`;
+  return rows.map((r) => ({
+    id: r.id,
+    number: Number(r.number),
+    kind: r.kind,
+    status: r.status,
+    problem: r.problem,
+    performer: r.performer,
+    partner: r.partner,
+    master: r.master,
+    plan: r.plan,
+    due_on: day(r.due_on),
+    overdue: r.overdue,
+    under_warranty: r.under_warranty,
+    created_at: r.created_at,
+    started_at: r.started_at,
+    finished_at: r.finished_at,
+    result_condition: r.result_condition,
+    unit_id: r.unit_id,
+    inv_no: r.inv_no,
+    serial_no: r.serial_no,
+    condition: r.condition,
+    name: r.name,
+    code: r.code,
+    ...seeCost ? { labor_cost: Number(r.labor_cost), parts_cost: Number(r.parts_cost), total_cost: Number(r.labor_cost) + Number(r.parts_cost) } : {}
+  }));
+}
+async function getRepair(sql, ctx, id) {
+  requireRole(ctx, "cashier");
+  if (!isUuid2(id))
+    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const [r] = await sql`
+    select r.*, u.inv_no, u.serial_no, u.condition, u.meter as unit_meter, u.warranty_until, i.name, i.code, i.meter_unit,
+      p.name as partner, us.name as master, cu.name as created_by_name, mp.name as plan, ${costSql(sql)} as parts_cost
+    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
+      left join core.partners p on p.id = r.partner_id left join core.users us on us.id = r.master_id
+      left join core.users cu on cu.id = r.created_by left join wh.maint_plans mp on mp.id = r.plan_id
+    where r.tenant_id = ${ctx.tenantId} and r.id = ${id}`;
+  if (!r)
+    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const seeCost = canSeeCost(ctx);
+  const parts = await sql`
+    select d.id as doc_id, d.number as doc_number, d.status, w.name as warehouse, i.code, i.name, i.base_uom, l.qty_base,
+      (select -sum(m.cost) from wh.moves m where m.doc_id = d.id and m.item_id = l.item_id and m.reverses is null) as cost
+    from wh.repair_parts rp join wh.docs d on d.id = rp.doc_id join wh.doc_lines l on l.doc_id = d.id join core.items i on i.id = l.item_id
+      left join wh.warehouses w on w.id = d.warehouse_from
+    where rp.repair_id = ${r.id} order by d.number, l.line_no`;
+  return {
+    id: r.id,
+    number: Number(r.number),
+    kind: r.kind,
+    status: r.status,
+    problem: r.problem,
+    photo: r.photo,
+    performer: r.performer,
+    master_id: r.master_id,
+    master: r.master,
+    partner_id: r.partner_id,
+    partner: r.partner,
+    plan_id: r.plan_id,
+    plan: r.plan,
+    due_on: day(r.due_on),
+    under_warranty: r.under_warranty,
+    created_at: r.created_at,
+    created_by: r.created_by_name,
+    started_at: r.started_at,
+    finished_at: r.finished_at,
+    result: r.result,
+    result_condition: r.result_condition,
+    meter: num(r.meter),
+    cancel_reason: r.cancel_reason,
+    unit: {
+      id: r.unit_id,
+      inv_no: r.inv_no,
+      serial_no: r.serial_no,
+      condition: r.condition,
+      name: r.name,
+      code: r.code,
+      meter: num(r.unit_meter),
+      meter_unit: r.meter_unit,
+      warranty_until: day(r.warranty_until)
+    },
+    parts: parts.map((p) => ({
+      doc_id: p.doc_id,
+      doc_number: Number(p.doc_number),
+      status: p.status,
+      warehouse: p.warehouse,
+      code: p.code,
+      name: p.name,
+      unit: p.base_uom,
+      qty: p.qty_base,
+      ...seeCost ? { cost: p.status === "posted" ? Number(p.cost ?? 0) : 0 } : {}
+    })),
+    ...seeCost ? { labor_cost: Number(r.labor_cost), parts_cost: Number(r.parts_cost), total_cost: Number(r.labor_cost) + Number(r.parts_cost) } : {}
+  };
+}
+async function repairStats(sql, ctx, q) {
+  requireRole(ctx, "storekeeper");
+  const from = q.get("from"), to = q.get("to");
+  if (from && Number.isNaN(Date.parse(from)) || to && Number.isNaN(Date.parse(to)))
+    throw new HttpError(400, "bad_date", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u043F\u0435\u0440\u0438\u043E\u0434");
+  const rows = await sql`
+    select i.id, i.code, i.name,
+      (select count(*) from wh.units x where x.item_id = i.id and x.condition = any(${ACTIVE})) as units,
+      count(*) filter (where r.kind = 'repair') as repairs,
+      count(*) filter (where r.kind = 'maintenance') as maintenance,
+      count(distinct r.unit_id) filter (where r.kind = 'repair') as units_repaired,
+      avg(extract(epoch from (r.finished_at - r.created_at)) / 86400) filter (where r.kind = 'repair') as avg_days,
+      sum(r.labor_cost) as labor, sum(${costSql(sql)}) as parts,
+      count(*) filter (where r.result_condition = 'broken') as unrepairable
+    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
+    where r.tenant_id = ${ctx.tenantId} and r.status = 'done'
+      and (${from}::timestamptz is null or r.finished_at >= ${from}::timestamptz)
+      and (${to}::timestamptz is null or r.finished_at <= ${to}::timestamptz)
+    group by i.id, i.code, i.name order by count(*) filter (where r.kind = 'repair') desc, i.name`;
+  return rows.map((r) => ({
+    item_id: r.id,
+    code: r.code,
+    name: r.name,
+    units: Number(r.units),
+    repairs: Number(r.repairs),
+    maintenance: Number(r.maintenance),
+    units_repaired: Number(r.units_repaired),
+    avg_days: r.avg_days == null ? null : Math.round(Number(r.avg_days) * 10) / 10,
+    unrepairable: Number(r.unrepairable),
+    labor_cost: Number(r.labor ?? 0),
+    parts_cost: Number(r.parts ?? 0),
+    total_cost: Number(r.labor ?? 0) + Number(r.parts ?? 0)
+  }));
+}
+function planFields(b, partial) {
+  const out = {};
+  if (!partial || b?.name !== undefined)
+    out.name = text(b?.name, "name", 200, true);
+  for (const k of ["every_days", "warn_days"])
+    if (b?.[k] !== undefined) {
+      if (b[k] !== null && (!Number.isSafeInteger(b[k]) || b[k] < (k === "warn_days" ? 0 : 1) || b[k] > 3650))
+        throw new HttpError(400, "bad_" + k, k === "every_days" ? "\u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0432 \u0434\u043D\u044F\u0445: \u043E\u0442 1 \u0434\u043E 3650" : "\u041F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0434\u0438\u0442\u044C \u0437\u0430: \u043E\u0442 0 \u0434\u043E 365 \u0434\u043D\u0435\u0439");
+      if (k === "warn_days" && b[k] === null)
+        throw new HttpError(400, "bad_warn_days", "\u041F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0434\u0438\u0442\u044C \u0437\u0430: \u043E\u0442 0 \u0434\u043E 365 \u0434\u043D\u0435\u0439");
+      out[k] = b[k];
+    }
+  if (b?.every_meter !== undefined)
+    out.every_meter = b.every_meter === null ? null : meterOf(b.every_meter);
+  if (out.every_meter !== undefined && out.every_meter !== null && Number(out.every_meter) <= 0)
+    throw new HttpError(400, "bad_meter", "\u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u043F\u043E \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0443 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+  if (b?.active !== undefined) {
+    if (typeof b.active !== "boolean")
+      throw new HttpError(400, "bad_active", "active: \u0434\u0430 \u0438\u043B\u0438 \u043D\u0435\u0442");
+    out.active = b.active;
+  }
+  return out;
+}
+async function createPlan(sql, ctx, b) {
+  requireRole(ctx, "manager");
+  const f = planFields(b, false);
+  if (f.every_days == null && f.every_meter == null)
+    throw new HttpError(400, "no_interval", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B: \u0434\u043D\u0438 \u0438\u043B\u0438 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
+  return inTx(sql, async (tx) => {
+    const ref = b?.item;
+    const [it] = isUuid2(ref) ? await tx`select id, track_units from core.items where tenant_id = ${ctx.tenantId} and id = ${ref}` : await tx`select id, track_units from core.items where tenant_id = ${ctx.tenantId} and code = ${String(ref ?? "")}`;
+    if (!it)
+      throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    if (!it.track_units)
+      throw new HttpError(400, "not_unit_item", "\u0413\u0440\u0430\u0444\u0438\u043A \u0422\u041E \u0441\u0442\u0430\u0432\u0438\u0442\u0441\u044F \u043D\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u0441 \u0443\u0447\u0451\u0442\u043E\u043C \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C");
+    if (b?.meter_unit !== undefined) {
+      if (b.meter_unit !== null && !["h", "km", "cycles"].includes(b.meter_unit))
+        throw new HttpError(400, "bad_meter_unit", "\u0421\u0447\u0451\u0442\u0447\u0438\u043A: \u043C\u043E\u0442\u043E\u0447\u0430\u0441\u044B, \u043A\u043C \u0438\u043B\u0438 \u0446\u0438\u043A\u043B\u044B");
+      await tx`update core.items set meter_unit = ${b.meter_unit} where id = ${it.id}`;
+    }
+    const [p] = await tx`insert into wh.maint_plans (tenant_id, item_id, name, every_days, every_meter, warn_days)
+      values (${ctx.tenantId}, ${it.id}, ${f.name}, ${f.every_days ?? null}, ${f.every_meter ?? null}, ${f.warn_days ?? 7}) returning id`;
+    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "create", objectType: "maint_plan", objectId: p.id, after: { ...f, item_id: it.id } });
+    return { id: p.id };
+  });
+}
+async function updatePlan(sql, ctx, id, b) {
+  requireRole(ctx, "manager");
+  if (!isUuid2(id))
+    throw new HttpError(404, "not_found", "\u0413\u0440\u0430\u0444\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const f = planFields(b, true);
+  return inTx(sql, async (tx) => {
+    const [p] = await tx`select * from wh.maint_plans where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
+    if (!p)
+      throw new HttpError(404, "not_found", "\u0413\u0440\u0430\u0444\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    const n = {
+      name: f.name ?? p.name,
+      every_days: "every_days" in f ? f.every_days : p.every_days,
+      every_meter: "every_meter" in f ? f.every_meter : p.every_meter,
+      warn_days: f.warn_days ?? p.warn_days,
+      active: f.active ?? p.active
+    };
+    if (n.every_days == null && n.every_meter == null)
+      throw new HttpError(400, "no_interval", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B: \u0434\u043D\u0438 \u0438\u043B\u0438 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
+    await tx`update wh.maint_plans set name = ${n.name}, every_days = ${n.every_days}, every_meter = ${n.every_meter}, warn_days = ${n.warn_days},
+      active = ${n.active} where id = ${p.id}`;
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "update",
+      objectType: "maint_plan",
+      objectId: p.id,
+      before: { name: p.name, every_days: p.every_days, every_meter: p.every_meter, active: p.active },
+      after: n
+    });
+    return { id: p.id };
+  });
+}
+async function listPlans(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const item = q.get("item");
+  const rows = await sql`select p.id, p.name, p.every_days, p.every_meter, p.warn_days, p.active, p.item_id, i.code, i.name as item_name, i.meter_unit,
+      (select count(*) from wh.units u where u.item_id = p.item_id and u.condition = any(${ACTIVE})) as units
+    from wh.maint_plans p join core.items i on i.id = p.item_id
+    where p.tenant_id = ${ctx.tenantId} and (${item}::text is null or i.code = ${item}::text or i.id::text = ${item}::text)
+    order by p.active desc, i.name, p.name`;
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    every_days: r.every_days,
+    every_meter: num(r.every_meter),
+    warn_days: r.warn_days,
+    active: r.active,
+    item_id: r.item_id,
+    code: r.code,
+    item_name: r.item_name,
+    meter_unit: r.meter_unit,
+    units: Number(r.units)
+  }));
+}
+async function maintenanceDue(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const wid = q.get("warehouse_id"), only = q.get("all") === "1" ? null : "due";
+  if (wid && !isUuid2(wid))
+    throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const rows = await sql`
+    with base as (
+      select p.id as plan_id, p.name as plan, p.every_days, p.every_meter, p.warn_days, u.id as unit_id, u.inv_no, u.serial_no, u.condition, u.meter,
+        u.warehouse_id, w.name as warehouse, i.name, i.code, i.meter_unit,
+        last.finished_at as last_at, last.meter as last_meter, u.created_at,
+        (select r.id from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status in ('open','in_work')) as open_repair,
+        (select r.number from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status in ('open','in_work')) as open_number
+      from wh.maint_plans p join wh.units u on u.item_id = p.item_id join core.items i on i.id = u.item_id
+        left join wh.warehouses w on w.id = u.warehouse_id
+        left join lateral (select r.finished_at, r.meter from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status = 'done'
+                           order by r.finished_at desc limit 1) last on true
+      where p.tenant_id = ${ctx.tenantId} and p.active and u.condition = any(${ACTIVE}) and u.condition <> 'broken'
+        and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)
+    ), calc as (
+      select b.*,
+        case when b.every_days is null then null
+             else ((coalesce(b.last_at, b.created_at) at time zone ${TZ})::date + b.every_days) end as due_date,
+        case when b.every_meter is null then null else coalesce(b.last_meter, 0) + b.every_meter end as due_meter
+      from base b
+    )
+    select c.*, (now() at time zone ${TZ})::date as today,
+      case when c.open_repair is not null then 'in_work'
+           when (c.due_date is not null and c.due_date < (now() at time zone ${TZ})::date)
+             or (c.due_meter is not null and c.meter is not null and c.meter >= c.due_meter) then 'overdue'
+           when (c.due_date is not null and c.due_date - c.warn_days <= (now() at time zone ${TZ})::date)
+             or (c.due_meter is not null and c.meter is not null and c.meter >= c.due_meter - c.every_meter * 0.1) then 'soon'
+           else 'ok' end as state
+    from calc c order by c.due_date nulls last, c.inv_no`;
+  const order = { overdue: 0, soon: 1, in_work: 2, ok: 3 };
+  return rows.filter((r) => !only || r.state !== "ok").sort((a, b) => order[a.state] - order[b.state]).map((r) => ({
+    plan_id: r.plan_id,
+    plan: r.plan,
+    unit_id: r.unit_id,
+    inv_no: r.inv_no,
+    serial_no: r.serial_no,
+    condition: r.condition,
+    name: r.name,
+    code: r.code,
+    warehouse: r.warehouse,
+    state: r.state,
+    due_date: day(r.due_date),
+    due_meter: num(r.due_meter),
+    meter: num(r.meter),
+    meter_unit: r.meter_unit,
+    last_done: r.last_at,
+    open_repair_id: r.open_repair,
+    open_repair_number: r.open_number == null ? null : Number(r.open_number)
+  }));
+}
+async function setMeter(sql, ctx, ref, b) {
+  requireRole(ctx, "storekeeper");
+  const v = meterOf(b?.value);
+  if (v === null)
+    throw new HttpError(400, "bad_meter", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
+  return inTx(sql, async (tx) => {
+    const u = await unitFor(tx, ctx.tenantId, ref, true);
+    if (!ACTIVE.includes(u.condition))
+      throw new HttpError(409, "unit_gone", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430");
+    if (u.meter !== null && Number(v) < Number(u.meter))
+      throw new HttpError(400, "meter_back", `\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043F\u0440\u0435\u0436\u043D\u0435\u0433\u043E (${Number(u.meter)})`);
+    await tx`update wh.units set meter = ${v} where id = ${u.id}`;
+    await tx`insert into wh.unit_events (tenant_id, unit_id, kind, reason, user_id)
+      values (${ctx.tenantId}, ${u.id}, 'meter', ${"\u0421\u0447\u0451\u0442\u0447\u0438\u043A: " + (u.meter === null ? "" : Number(u.meter) + " \u2192 ") + Number(v)}, ${ctx.userId})`;
+    return { id: u.id, meter: Number(v) };
+  });
+}
+async function dashboardCounts(sql, ctx, wid) {
+  const [t] = await sql`select
+      (select count(*) from wh.repairs r join wh.units u on u.id = r.unit_id where r.tenant_id = ${ctx.tenantId} and r.status in ('open','in_work')
+         and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)) as open_repairs,
+      (select count(*) from wh.repairs r join wh.units u on u.id = r.unit_id where r.tenant_id = ${ctx.tenantId} and r.status in ('open','in_work')
+         and r.due_on < (now() at time zone ${TZ})::date and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)) as late_repairs`;
+  const due = await maintenanceDue(sql, ctx, new URLSearchParams(wid ? { warehouse_id: wid } : {}));
+  return { open_repairs: Number(t.open_repairs), late_repairs: Number(t.late_repairs), maint_overdue: due.filter((d) => d.state === "overdue").length };
+}
+var TZ, isUuid2 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s), isDate = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)), PHOTO, OPEN, RESULT, METER, day = (d) => d instanceof Date ? d.toISOString().slice(0, 10) : d ?? null, num = (v) => v == null ? null : Number(v), costSql = (sql) => sql`coalesce((select -sum(m.cost) from wh.repair_parts p join wh.docs d on d.id = p.doc_id join wh.moves m on m.doc_id = d.id
+      where p.repair_id = r.id and d.status = 'posted' and m.reverses is null), 0)`;
+var init_repairs = __esm(() => {
+  init_db();
+  init_auth();
+  init_qty();
+  init_docs();
+  init_units();
+  TZ = process.env.ERP_TZ ?? "Asia/Baku";
+  PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+  OPEN = ["open", "in_work"];
+  RESULT = ["new", "used", "broken"];
+  METER = /^\d{1,12}(\.\d)?$/;
+});
+
+// src/wh/issues.ts
+function photoOf2(p) {
+  if (p === undefined || p === null)
+    return null;
+  if (typeof p !== "string" || p.length > 400000 || !PHOTO2.test(p))
+    throw new HttpError(400, "bad_photo", "\u0424\u043E\u0442\u043E: JPEG, PNG \u0438\u043B\u0438 WebP \u0434\u043E 300 \u041A\u0411");
+  return p;
+}
+function note(v, max = 1000) {
+  if (v === undefined || v === null || v === "")
+    return null;
+  if (typeof v !== "string" || v.length > max)
+    throw new HttpError(400, "bad_note", `\u041A\u043E\u043C\u043C\u0435\u043D\u0442\u0430\u0440\u0438\u0439: \u0442\u0435\u043A\u0441\u0442 \u0434\u043E ${max} \u0437\u043D\u0430\u043A\u043E\u0432`);
+  return v.trim() || null;
+}
+async function listSites(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const all = q.get("all") === "1";
+  const rows = await sql`select s.id, s.name, s.address, s.active, s.partner_id, p.name as partner,
+      (select count(*) from wh.issue_lines l join wh.issues i on i.id = l.issue_id where i.site_id = s.id and l.closed_at is null) as on_site
+    from wh.sites s left join core.partners p on p.id = s.partner_id
+    where s.tenant_id = ${ctx.tenantId} and (${all} or s.active) order by s.active desc, s.name`;
+  return rows.map((r) => ({ ...r, on_site: Number(r.on_site) }));
+}
+async function createSite(sql, ctx, b) {
+  requireRole(ctx, "storekeeper");
+  const name = typeof b?.name === "string" ? b.name.trim() : "";
+  if (!name || name.length > 200)
+    throw new HttpError(400, "no_name", "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u043E\u0431\u044A\u0435\u043A\u0442\u0430: \u043E\u0442 1 \u0434\u043E 200 \u0437\u043D\u0430\u043A\u043E\u0432");
+  return inTx(sql, async (tx) => {
+    if (b?.partner_id != null) {
+      if (!isUuid3(b.partner_id))
+        throw new HttpError(400, "bad_partner", "\u041A\u043B\u0438\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+      const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
+      if (!p)
+        throw new HttpError(400, "bad_partner", "\u041A\u043B\u0438\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    }
+    const [dup] = await tx`select id from wh.sites where tenant_id = ${ctx.tenantId} and lower(name) = lower(${name})`;
+    if (dup)
+      throw new HttpError(409, "duplicate_site", "\u041E\u0431\u044A\u0435\u043A\u0442 \u0441 \u0442\u0430\u043A\u0438\u043C \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435\u043C \u0443\u0436\u0435 \u0435\u0441\u0442\u044C");
+    const [s] = await tx`insert into wh.sites (tenant_id, name, address, partner_id) values (${ctx.tenantId}, ${name}, ${note(b?.address, 300)}, ${b?.partner_id ?? null}) returning id`;
+    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "create", objectType: "site", objectId: s.id, after: { name } });
+    return { id: s.id };
+  });
+}
+async function updateSite(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  if (!isUuid3(id))
+    throw new HttpError(404, "not_found", "\u041E\u0431\u044A\u0435\u043A\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  return inTx(sql, async (tx) => {
+    const [s] = await tx`select * from wh.sites where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
+    if (!s)
+      throw new HttpError(404, "not_found", "\u041E\u0431\u044A\u0435\u043A\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    const name = b?.name !== undefined ? typeof b.name === "string" ? b.name.trim() : "" : s.name;
+    if (!name || name.length > 200)
+      throw new HttpError(400, "no_name", "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u043E\u0431\u044A\u0435\u043A\u0442\u0430: \u043E\u0442 1 \u0434\u043E 200 \u0437\u043D\u0430\u043A\u043E\u0432");
+    if (name.toLowerCase() !== s.name.toLowerCase()) {
+      const [dup] = await tx`select id from wh.sites where tenant_id = ${ctx.tenantId} and lower(name) = lower(${name}) and id <> ${s.id}`;
+      if (dup)
+        throw new HttpError(409, "duplicate_site", "\u041E\u0431\u044A\u0435\u043A\u0442 \u0441 \u0442\u0430\u043A\u0438\u043C \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435\u043C \u0443\u0436\u0435 \u0435\u0441\u0442\u044C");
+    }
+    if (b?.active !== undefined && typeof b.active !== "boolean")
+      throw new HttpError(400, "bad_active", "active: \u0434\u0430 \u0438\u043B\u0438 \u043D\u0435\u0442");
+    if (b?.active === false) {
+      const [n] = await tx`select count(*)::int as n from wh.issue_lines l join wh.issues i on i.id = l.issue_id where i.site_id = ${s.id} and l.closed_at is null`;
+      if (n.n)
+        throw new HttpError(409, "site_busy", `\u041D\u0430 \u043E\u0431\u044A\u0435\u043A\u0442\u0435 \u0435\u0449\u0451 ${n.n} \u0435\u0434. \u0442\u0435\u0445\u043D\u0438\u043A\u0438: \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043F\u0440\u0438\u043C\u0438\u0442\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0442`);
+    }
+    await tx`update wh.sites set name = ${name}, address = ${b?.address !== undefined ? note(b.address, 300) : s.address},
+      active = ${b?.active ?? s.active} where id = ${s.id}`;
+    return { id: s.id };
+  });
+}
+async function nextNumber2(tx, tenantId) {
+  const [c] = await tx`insert into core.counters (tenant_id, key, value) values (${tenantId}, 'issue', 1)
+    on conflict (tenant_id, key) do update set value = core.counters.value + 1 returning value`;
+  return Number(c.value);
+}
+async function holderOf(tx, ctx, b) {
+  let user = null, site = null;
+  if (b?.user_id != null) {
+    if (!isUuid3(b.user_id))
+      throw new HttpError(400, "bad_user", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    [user] = await tx`select id, name, role from core.users where tenant_id = ${ctx.tenantId} and id = ${b.user_id}`;
+    if (!user || user.role === "device")
+      throw new HttpError(400, "bad_user", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  }
+  if (b?.site_id != null) {
+    if (!isUuid3(b.site_id))
+      throw new HttpError(400, "bad_site", "\u041E\u0431\u044A\u0435\u043A\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    [site] = await tx`select id, name, active from wh.sites where tenant_id = ${ctx.tenantId} and id = ${b.site_id}`;
+    if (!site)
+      throw new HttpError(400, "bad_site", "\u041E\u0431\u044A\u0435\u043A\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    if (!site.active)
+      throw new HttpError(409, "site_off", "\u041E\u0431\u044A\u0435\u043A\u0442 \u0437\u0430\u043A\u0440\u044B\u0442");
+  }
+  if (!user && !site)
+    throw new HttpError(400, "no_holder", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435, \u043A\u043E\u043C\u0443 \u0432\u044B\u0434\u0430\u0442\u044C: \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430 \u0438\u043B\u0438 \u043E\u0431\u044A\u0435\u043A\u0442");
+  if (b?.due_back != null && !isDate2(b.due_back))
+    throw new HttpError(400, "bad_date", "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
+  return { user, site, label: [user?.name, site && "\u043E\u0431\u044A\u0435\u043A\u0442 " + site.name].filter(Boolean).join(", ") };
+}
+async function lockUnits(tx, ctx, refs) {
+  if (!Array.isArray(refs) || !refs.length)
+    throw new HttpError(400, "no_units", "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u043F\u043E \u043D\u043E\u043C\u0435\u0440\u0430\u043C");
+  if (refs.length > 200)
+    throw new HttpError(400, "too_many_units", "\u0411\u043E\u043B\u044C\u0448\u0435 200 \u0435\u0434\u0438\u043D\u0438\u0446 \u0437\u0430 \u0440\u0430\u0437");
+  const out = [];
+  for (const ref of refs) {
+    if (typeof ref !== "string" || !ref)
+      throw new HttpError(400, "unknown_unit", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+    const [u] = isUuid3(ref) ? await tx`select u.*, i.name from wh.units u join core.items i on i.id = u.item_id where u.tenant_id = ${ctx.tenantId} and u.id = ${ref} for update of u` : await tx`select u.*, i.name from wh.units u join core.items i on i.id = u.item_id where u.tenant_id = ${ctx.tenantId} and u.inv_no = ${ref} for update of u`;
+    if (!u || u.condition === "voided")
+      throw new HttpError(400, "unknown_unit", `\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430: ${ref}`);
+    if (out.some((x) => x.id === u.id))
+      throw new HttpError(400, "duplicate_unit", `${u.inv_no} \u0432\u044B\u0431\u0440\u0430\u043D\u0430 \u0434\u0432\u0430\u0436\u0434\u044B`);
+    out.push(u);
+  }
+  return out;
+}
+async function event(tx, ctx, unitId, issueId, kind, reason, e = {}) {
+  await tx`insert into wh.unit_events (tenant_id, unit_id, kind, from_condition, to_condition, reason, photo, user_id, issue_id)
+    values (${ctx.tenantId}, ${unitId}, ${kind}, ${e.from ?? null}, ${e.to ?? null}, ${reason}, ${e.photo ?? null}, ${ctx.userId}, ${issueId})`;
+}
+async function openIssueTx(tx, ctx, b, fromIssueId = null, units) {
+  const who = await holderOf(tx, ctx, b);
+  const list = units ?? await lockUnits(tx, ctx, b?.units);
+  for (const u of list) {
+    if (!["new", "used"].includes(u.condition))
+      throw new HttpError(409, "unit_not_ready", `${u.inv_no}: \u0432 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0438 \xAB${u.condition === "needs_repair" ? "\u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430" : u.condition === "in_repair" ? "\u0432 \u0440\u0435\u043C\u043E\u043D\u0442\u0435" : u.condition === "broken" ? "\u043D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435" : "\u0441\u043F\u0438\u0441\u0430\u043D\u043E"}\xBB \u0432\u044B\u0434\u0430\u0432\u0430\u0442\u044C \u043D\u0435\u043B\u044C\u0437\u044F`);
+    if (!fromIssueId) {
+      const [busy] = await tx`select i.number from wh.issue_lines l join wh.issues i on i.id = l.issue_id where l.unit_id = ${u.id} and l.closed_at is null`;
+      if (busy)
+        throw new HttpError(409, "unit_issued", `${u.inv_no} \u0443\u0436\u0435 \u0432\u044B\u0434\u0430\u043D\u0430 (\u0432\u044B\u0434\u0430\u0447\u0430 \u2116${busy.number})`);
+    }
+    const [rep] = await tx`select number from wh.repairs where unit_id = ${u.id} and status in ('open','in_work')`;
+    if (rep)
+      throw new HttpError(409, "repair_open", `${u.inv_no}: \u043E\u0442\u043A\u0440\u044B\u0442\u0430 \u0437\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442 \u2116${rep.number}`);
+    if (!u.warehouse_id)
+      throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u043D\u0435 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435`);
+    const [w] = await tx`select kind from wh.warehouses where id = ${u.warehouse_id}`;
+    if (w.kind === "transit")
+      throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u0432 \u043F\u0443\u0442\u0438: \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043F\u0440\u0438\u043C\u0438\u0442\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435`);
+  }
+  const number = await nextNumber2(tx, ctx.tenantId);
+  const [i] = await tx`insert into wh.issues (tenant_id, number, user_id, site_id, due_back, note, from_issue_id, issued_by)
+    values (${ctx.tenantId}, ${number}, ${who.user?.id ?? null}, ${who.site?.id ?? null}, ${b?.due_back ?? null}, ${note(b?.note)}, ${fromIssueId}, ${ctx.userId})
+    returning id`;
+  for (const u of list) {
+    await tx`insert into wh.issue_lines (issue_id, unit_id, warehouse_id) values (${i.id}, ${u.id}, ${u.warehouse_id})`;
+    await event(tx, ctx, u.id, i.id, "issued", `\u0412\u044B\u0434\u0430\u0447\u0430 \u2116${number}: ${who.label}` + (b?.due_back ? `, \u0432\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E ${b.due_back}` : ""));
+  }
+  await audit(tx, {
+    tenantId: ctx.tenantId,
+    userId: ctx.userId,
+    module: "wh",
+    action: "create",
+    objectType: "issue",
+    objectId: i.id,
+    after: { number, user_id: who.user?.id ?? null, site_id: who.site?.id ?? null, units: list.map((u) => u.inv_no), from_issue_id: fromIssueId }
+  });
+  return { id: i.id, number, units: list.length };
+}
+async function createIssue(sql, ctx, b) {
+  requireRole(ctx, "storekeeper");
+  return inTx(sql, (tx) => openIssueTx(tx, ctx, b));
+}
+async function lockIssue(tx, ctx, id) {
+  if (!isUuid3(id))
+    throw new HttpError(404, "not_found", "\u0412\u044B\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const [i] = await tx`select * from wh.issues where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
+  if (!i)
+    throw new HttpError(404, "not_found", "\u0412\u044B\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  return i;
+}
+async function openLines(tx, issue, refs) {
+  const lines = await tx`select l.*, u.inv_no, u.condition, u.item_id from wh.issue_lines l join wh.units u on u.id = l.unit_id
+    where l.issue_id = ${issue.id} and l.closed_at is null order by u.inv_no for update of l`;
+  if (refs === undefined || refs === null)
+    return lines;
+  if (!Array.isArray(refs) || !refs.length)
+    throw new HttpError(400, "no_units", "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0443");
+  const out = [];
+  for (const r of refs) {
+    const ref = typeof r === "object" && r !== null ? r.unit : r;
+    const l = lines.find((x) => x.unit_id === ref || x.inv_no === ref);
+    if (!l)
+      throw new HttpError(400, "not_in_issue", `${String(ref)}: \u043D\u0435\u0442 \u0441\u0440\u0435\u0434\u0438 \u043D\u0435\u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0451\u043D\u043D\u043E\u0433\u043E \u043F\u043E \u044D\u0442\u043E\u0439 \u0432\u044B\u0434\u0430\u0447\u0435`);
+    if (out.includes(l))
+      throw new HttpError(400, "duplicate_unit", `${l.inv_no} \u0432\u044B\u0431\u0440\u0430\u043D\u0430 \u0434\u0432\u0430\u0436\u0434\u044B`);
+    out.push(l);
+  }
+  return out;
+}
+async function closeIfDone(tx, issueId) {
+  const [n] = await tx`select count(*)::int as n from wh.issue_lines where issue_id = ${issueId} and closed_at is null`;
+  if (!n.n)
+    await tx`update wh.issues set status = 'closed', closed_at = now() where id = ${issueId}`;
+}
+async function returnUnits(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  if (!Array.isArray(b?.lines) || !b.lines.length)
+    throw new HttpError(400, "no_units", "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435, \u0447\u0442\u043E \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0430\u0435\u0442\u0441\u044F");
+  return inTx(sql, async (tx) => {
+    const i = await lockIssue(tx, ctx, id);
+    if (i.status !== "open")
+      throw new HttpError(409, "issue_closed", "\u041F\u043E \u044D\u0442\u043E\u0439 \u0432\u044B\u0434\u0430\u0447\u0435 \u0432\u0441\u0451 \u0443\u0436\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E");
+    const lines = await openLines(tx, i, b.lines);
+    const repairs = [];
+    for (let k = 0;k < lines.length; k++) {
+      const l = lines[k], spec = b.lines[k] ?? {};
+      const cond = typeof spec === "object" && spec?.condition || null;
+      if (cond !== null && !BACK.includes(cond))
+        throw new HttpError(400, "bad_condition", "\u041F\u043E\u0441\u043B\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430: \u043D\u043E\u0432\u043E\u0435, \u0431/\u0443, \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430 \u0438\u043B\u0438 \u043D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435");
+      const comment = note(typeof spec === "object" ? spec?.note : null, 1000), photo = photoOf2(typeof spec === "object" ? spec?.photo : null);
+      if ((cond === "needs_repair" || cond === "broken") && !comment)
+        throw new HttpError(400, "no_note", `${l.inv_no}: \u043E\u043F\u0438\u0448\u0438\u0442\u0435, \u0447\u0442\u043E \u0441 \u043D\u0435\u0439 \u043D\u0435 \u0442\u0430\u043A`);
+      const [u] = await tx`select * from wh.units where id = ${l.unit_id} for update`;
+      const to = cond ?? u.condition;
+      let repairId = null;
+      if (to !== u.condition && ["new", "used", "needs_repair", "in_repair", "broken"].includes(u.condition)) {
+        await tx`update wh.units set condition = ${to} where id = ${u.id}`;
+      }
+      await event(tx, ctx, u.id, i.id, "back", `\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E \u0432\u044B\u0434\u0430\u0447\u0435 \u2116${i.number}` + (comment ? ": " + comment : ""), { from: to !== u.condition ? u.condition : null, to: to !== u.condition ? to : null, photo });
+      if (to === "needs_repair" || to === "broken") {
+        const [open] = await tx`select id from wh.repairs where unit_id = ${u.id} and status in ('open','in_work')`;
+        if (!open) {
+          const r = await createRepairTx(tx, ctx, { unit: u.id, problem: `\u041F\u043E\u0441\u043B\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430 \u043F\u043E \u0432\u044B\u0434\u0430\u0447\u0435 \u2116${i.number}: ${comment}`, photo });
+          repairs.push({ inv_no: u.inv_no, number: r.number, id: r.id });
+          repairId = r.id;
+        }
+      }
+      await tx`update wh.issue_lines set closed_at = now(), close_kind = 'returned', return_condition = ${to}, return_note = ${comment},
+        return_photo = ${photo}, closed_by = ${ctx.userId}, repair_id = ${repairId} where id = ${l.id}`;
+    }
+    await closeIfDone(tx, i.id);
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "return",
+      objectType: "issue",
+      objectId: i.id,
+      after: { units: lines.map((l) => l.inv_no), repairs: repairs.map((r) => r.number) }
+    });
+    return { id: i.id, returned: lines.length, repairs };
+  });
+}
+async function transferIssue(sql, ctx, id, b) {
+  requireRole(ctx, "storekeeper");
+  return inTx(sql, async (tx) => {
+    const i = await lockIssue(tx, ctx, id);
+    if (i.status !== "open")
+      throw new HttpError(409, "issue_closed", "\u041F\u043E \u044D\u0442\u043E\u0439 \u0432\u044B\u0434\u0430\u0447\u0435 \u0432\u0441\u0451 \u0443\u0436\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E");
+    const lines = await openLines(tx, i, b?.units);
+    if ((b?.user_id ?? null) === i.user_id && (b?.site_id ?? null) === i.site_id)
+      throw new HttpError(400, "same_holder", "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u0443\u0436\u0435 \u0443 \u044D\u0442\u043E\u0433\u043E \u0434\u0435\u0440\u0436\u0430\u0442\u0435\u043B\u044F");
+    for (const l of lines)
+      await tx`update wh.issue_lines set closed_at = now(), close_kind = 'transferred', closed_by = ${ctx.userId} where id = ${l.id}`;
+    const units = [];
+    for (const l of lines) {
+      const [u] = await tx`select u.*, i.name from wh.units u join core.items i on i.id = u.item_id where u.id = ${l.unit_id} for update of u`;
+      units.push(u);
+    }
+    const n = await openIssueTx(tx, ctx, { user_id: b?.user_id, site_id: b?.site_id, due_back: b?.due_back !== undefined ? b.due_back : day2(i.due_back), note: b?.note }, i.id, units);
+    await closeIfDone(tx, i.id);
+    return n;
+  });
+}
+async function markLost(sql, ctx, id, b) {
+  requireRole(ctx, "manager");
+  const comment = note(b?.note);
+  if (!comment)
+    throw new HttpError(400, "no_note", "\u041E\u043F\u0438\u0448\u0438\u0442\u0435, \u0447\u0442\u043E \u0441\u043B\u0443\u0447\u0438\u043B\u043E\u0441\u044C");
+  return inTx(sql, async (tx) => {
+    const i = await lockIssue(tx, ctx, id);
+    if (i.status !== "open")
+      throw new HttpError(409, "issue_closed", "\u041F\u043E \u044D\u0442\u043E\u0439 \u0432\u044B\u0434\u0430\u0447\u0435 \u0432\u0441\u0451 \u0443\u0436\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E");
+    const lines = await openLines(tx, i, b?.units);
+    for (const l of lines) {
+      await tx`update wh.issue_lines set closed_at = now(), close_kind = 'lost', return_note = ${comment}, closed_by = ${ctx.userId} where id = ${l.id}`;
+      await event(tx, ctx, l.unit_id, i.id, "lost", `\u0423\u0442\u0435\u0440\u044F\u043D\u0430 \u043F\u043E \u0432\u044B\u0434\u0430\u0447\u0435 \u2116${i.number}: ${comment}`);
+    }
+    await closeIfDone(tx, i.id);
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "lost",
+      objectType: "issue",
+      objectId: i.id,
+      after: { units: lines.map((l) => l.inv_no), note: comment }
+    });
+    return { id: i.id, lost: lines.map((l) => l.inv_no) };
+  });
+}
+async function ackIssue(sql, ctx, id) {
+  requireRole(ctx, "cashier");
+  return inTx(sql, async (tx) => {
+    const i = await lockIssue(tx, ctx, id);
+    if (i.user_id !== ctx.userId)
+      throw new HttpError(403, "not_yours", "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u044C \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043C\u043E\u0436\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0442\u043E\u0442, \u043A\u043E\u043C\u0443 \u0432\u044B\u0434\u0430\u043D\u043E");
+    if (i.ack_at)
+      return { id: i.id, ack_at: i.ack_at, already: true };
+    const [r] = await tx`update wh.issues set ack_at = now() where id = ${i.id} returning ack_at`;
+    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "ack", objectType: "issue", objectId: i.id, after: { number: Number(i.number) } });
+    return { id: i.id, ack_at: r.ack_at };
+  });
+}
+async function onHand(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const mine = q.get("mine") === "1" || RANK[ctx.role] < RANK.storekeeper;
+  const uid = mine ? ctx.userId : q.get("user_id"), sid = q.get("site_id"), overdue = q.get("overdue") === "1";
+  if (uid && !isUuid3(uid) || sid && !isUuid3(sid))
+    throw new HttpError(400, "bad_filter", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u0438\u043B\u044C\u0442\u0440");
+  const term = (q.get("q") ?? "").trim().slice(0, 100), like = "%" + term.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select i.id as issue_id, i.number, i.issued_at, i.due_back, i.ack_at, i.user_id, us.name as user_name, i.site_id, s.name as site,
+      u.id as unit_id, u.inv_no, u.serial_no, u.condition, u.cost, it.name, it.code, w.name as warehouse, ${overdueSql(sql)} as overdue
+    from wh.issue_lines l join wh.issues i on i.id = l.issue_id join wh.units u on u.id = l.unit_id join core.items it on it.id = u.item_id
+      left join core.users us on us.id = i.user_id left join wh.sites s on s.id = i.site_id left join wh.warehouses w on w.id = l.warehouse_id
+    where i.tenant_id = ${ctx.tenantId} and l.closed_at is null
+      and (${uid}::uuid is null or i.user_id = ${uid}::uuid) and (${sid}::uuid is null or i.site_id = ${sid}::uuid)
+      and (not ${overdue} or ${overdueSql(sql)})
+      and (${term} = '' or u.inv_no ilike ${like} or u.serial_no ilike ${like} or it.name ilike ${like})
+    order by ${overdueSql(sql)} desc, i.due_back nulls last, i.number, u.inv_no limit 2000`;
+  return rows.map((r) => ({
+    issue_id: r.issue_id,
+    number: Number(r.number),
+    issued_at: r.issued_at,
+    due_back: day2(r.due_back),
+    ack_at: r.ack_at,
+    overdue: r.overdue,
+    user_id: r.user_id,
+    user: r.user_name,
+    site_id: r.site_id,
+    site: r.site,
+    unit_id: r.unit_id,
+    inv_no: r.inv_no,
+    serial_no: r.serial_no,
+    condition: r.condition,
+    name: r.name,
+    code: r.code,
+    warehouse: r.warehouse,
+    ...seeCost ? { cost: r.cost == null ? null : Number(r.cost) } : {}
+  }));
+}
+async function holders(sql, ctx) {
+  requireRole(ctx, "storekeeper");
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select coalesce(i.user_id::text, '') as user_id, us.name as user_name, us.role, coalesce(i.site_id::text, '') as site_id, s.name as site,
+      count(*) as units, count(*) filter (where ${overdueSql(sql)}) as overdue, count(*) filter (where i.user_id is not null and i.ack_at is null) as not_ack,
+      coalesce(sum(u.cost), 0) as cost, min(i.issued_at) as since
+    from wh.issue_lines l join wh.issues i on i.id = l.issue_id join wh.units u on u.id = l.unit_id
+      left join core.users us on us.id = i.user_id left join wh.sites s on s.id = i.site_id
+    where i.tenant_id = ${ctx.tenantId} and l.closed_at is null
+    group by 1, 2, 3, 4, 5 order by count(*) filter (where ${overdueSql(sql)}) desc, count(*) desc`;
+  return rows.map((r) => ({
+    user_id: r.user_id || null,
+    user: r.user_name,
+    site_id: r.site_id || null,
+    site: r.site,
+    units: Number(r.units),
+    overdue: Number(r.overdue),
+    not_ack: Number(r.not_ack),
+    since: r.since,
+    ...seeCost ? { cost: Number(r.cost) } : {}
+  }));
+}
+async function listIssues(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const status = q.get("status") ?? "open";
+  if (!["open", "closed", "all"].includes(status))
+    throw new HttpError(400, "bad_status", "\u0421\u0442\u0430\u0442\u0443\u0441: open, closed \u0438\u043B\u0438 all");
+  const mine = q.get("mine") === "1" || RANK[ctx.role] < RANK.storekeeper;
+  const uid = mine ? ctx.userId : q.get("user_id"), sid = q.get("site_id");
+  if (uid && !isUuid3(uid) || sid && !isUuid3(sid))
+    throw new HttpError(400, "bad_filter", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u0438\u043B\u044C\u0442\u0440");
+  const rows = await sql`
+    select i.id, i.number, i.status, i.issued_at, i.due_back, i.ack_at, i.closed_at, i.note, us.name as user_name, s.name as site, ib.name as issued_by,
+      (select count(*) from wh.issue_lines l where l.issue_id = i.id) as units,
+      (select count(*) from wh.issue_lines l where l.issue_id = i.id and l.closed_at is null) as on_hand,
+      (i.status = 'open' and ${overdueSql(sql)}) as overdue
+    from wh.issues i left join core.users us on us.id = i.user_id left join wh.sites s on s.id = i.site_id left join core.users ib on ib.id = i.issued_by
+    where i.tenant_id = ${ctx.tenantId} and (${status} = 'all' or i.status = ${status})
+      and (${uid}::uuid is null or i.user_id = ${uid}::uuid) and (${sid}::uuid is null or i.site_id = ${sid}::uuid)
+    order by i.number desc limit 500`;
+  return rows.map((r) => ({
+    id: r.id,
+    number: Number(r.number),
+    status: r.status,
+    issued_at: r.issued_at,
+    due_back: day2(r.due_back),
+    ack_at: r.ack_at,
+    closed_at: r.closed_at,
+    note: r.note,
+    user: r.user_name,
+    site: r.site,
+    issued_by: r.issued_by,
+    units: Number(r.units),
+    on_hand: Number(r.on_hand),
+    overdue: r.overdue
+  }));
+}
+async function getIssue(sql, ctx, id) {
+  requireRole(ctx, "cashier");
+  if (!isUuid3(id))
+    throw new HttpError(404, "not_found", "\u0412\u044B\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const [i] = await sql`
+    select i.*, us.name as user_name, s.name as site, ib.name as issued_by_name, f.number as from_number, ${overdueSql(sql)} as overdue_now
+    from wh.issues i left join core.users us on us.id = i.user_id left join wh.sites s on s.id = i.site_id
+      left join core.users ib on ib.id = i.issued_by left join wh.issues f on f.id = i.from_issue_id
+    where i.tenant_id = ${ctx.tenantId} and i.id = ${id}`;
+  if (!i)
+    throw new HttpError(404, "not_found", "\u0412\u044B\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  if (RANK[ctx.role] < RANK.storekeeper && i.user_id !== ctx.userId)
+    throw new HttpError(404, "not_found", "\u0412\u044B\u0434\u0430\u0447\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const lines = await sql`
+    select l.unit_id, u.inv_no, u.serial_no, u.condition, it.name, w.name as warehouse, l.closed_at, l.close_kind, l.return_condition, l.return_note,
+      l.return_photo is not null as has_photo, cb.name as closed_by, r.id as repair_id, r.number as repair_number,
+      (select n.id from wh.issues n where n.from_issue_id = l.issue_id and exists (select 1 from wh.issue_lines x where x.issue_id = n.id and x.unit_id = l.unit_id)) as next_issue_id
+    from wh.issue_lines l join wh.units u on u.id = l.unit_id join core.items it on it.id = u.item_id left join wh.warehouses w on w.id = l.warehouse_id
+      left join core.users cb on cb.id = l.closed_by left join wh.repairs r on r.id = l.repair_id
+    where l.issue_id = ${i.id} order by u.inv_no`;
+  return {
+    id: i.id,
+    number: Number(i.number),
+    status: i.status,
+    user_id: i.user_id,
+    user: i.user_name,
+    site_id: i.site_id,
+    site: i.site,
+    due_back: day2(i.due_back),
+    overdue: i.status === "open" && i.overdue_now,
+    note: i.note,
+    issued_at: i.issued_at,
+    issued_by: i.issued_by_name,
+    ack_at: i.ack_at,
+    closed_at: i.closed_at,
+    from_issue_id: i.from_issue_id,
+    from_number: i.from_number == null ? null : Number(i.from_number),
+    can_ack: i.user_id === ctx.userId && !i.ack_at,
+    lines: lines.map((l) => ({
+      unit_id: l.unit_id,
+      inv_no: l.inv_no,
+      serial_no: l.serial_no,
+      condition: l.condition,
+      name: l.name,
+      warehouse: l.warehouse,
+      closed_at: l.closed_at,
+      close_kind: l.close_kind,
+      return_condition: l.return_condition,
+      return_note: l.return_note,
+      has_photo: l.has_photo,
+      closed_by: l.closed_by,
+      repair_id: l.repair_id,
+      repair_number: l.repair_number == null ? null : Number(l.repair_number),
+      next_issue_id: l.next_issue_id
+    }))
+  };
+}
+async function dashboardCounts2(sql, ctx) {
+  const mine = RANK[ctx.role] < RANK.storekeeper ? ctx.userId : null;
+  const [t] = await sql`select count(*) as on_hand, count(*) filter (where ${overdueSql(sql)}) as overdue,
+      count(distinct i.id) filter (where i.user_id = ${ctx.userId} and i.ack_at is null) as to_ack
+    from wh.issue_lines l join wh.issues i on i.id = l.issue_id
+    where i.tenant_id = ${ctx.tenantId} and l.closed_at is null and (${mine}::uuid is null or i.user_id = ${mine}::uuid)`;
+  return { issued_on_hand: Number(t.on_hand), issued_overdue: Number(t.overdue), issued_to_ack: Number(t.to_ack) };
+}
+async function holderOfUnit(sql, unitId) {
+  const [h] = await sql`select i.id, i.number, i.due_back, i.issued_at, i.ack_at, us.name as user_name, s.name as site, ${overdueSql(sql)} as overdue
+    from wh.issue_lines l join wh.issues i on i.id = l.issue_id left join core.users us on us.id = i.user_id left join wh.sites s on s.id = i.site_id
+    where l.unit_id = ${unitId} and l.closed_at is null`;
+  return h ? { issue_id: h.id, number: Number(h.number), user: h.user_name, site: h.site, due_back: day2(h.due_back), issued_at: h.issued_at, ack_at: h.ack_at, overdue: h.overdue } : null;
+}
+var TZ2, isUuid3 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s), isDate2 = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)), PHOTO2, BACK, RANK, day2 = (d) => d instanceof Date ? d.toISOString().slice(0, 10) : d ?? null, overdueSql = (sql) => sql`(i.due_back is not null and i.due_back < (now() at time zone ${TZ2})::date)`;
+var init_issues = __esm(() => {
+  init_db();
+  init_auth();
+  init_qty();
+  init_repairs();
+  TZ2 = process.env.ERP_TZ ?? "Asia/Baku";
+  PHOTO2 = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+  BACK = ["new", "used", "needs_repair", "broken"];
+  RANK = { device: 0, cashier: 1, storekeeper: 2, manager: 3, owner: 4 };
+});
+
 // src/wh/units.ts
 function wholeCount(qtyBase, code) {
   const m = toMilli(qtyBase);
@@ -343,6 +1468,9 @@ async function checkDraftUnits(tx, ctx, type, item, qtyBase, warehouseFrom, give
         throw new HttpError(409, "unit_gone", `${u.inv_no} \u0443\u0436\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430`);
       if (u.warehouse_id !== warehouseFrom)
         throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u043D\u0435 \u043D\u0430 \u044D\u0442\u043E\u043C \u0441\u043A\u043B\u0430\u0434\u0435`);
+      const [iss] = await tx`select i.number from wh.issue_lines l join wh.issues i on i.id = l.issue_id where l.unit_id = ${u.id} and l.closed_at is null`;
+      if (iss)
+        throw new HttpError(409, "unit_issued", `${u.inv_no} \u0432\u044B\u0434\u0430\u043D\u0430 (\u0432\u044B\u0434\u0430\u0447\u0430 \u2116${iss.number}): \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043F\u0440\u0438\u043C\u0438\u0442\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0442`);
       if (type !== "transfer") {
         const [r] = await tx`select number from wh.repairs where unit_id = ${u.id} and status in ('open','in_work')`;
         if (r)
@@ -359,7 +1487,7 @@ async function checkDraftUnits(tx, ctx, type, item, qtyBase, warehouseFrom, give
 async function findUnit(tx, tenantId, ref) {
   if (typeof ref !== "string" || !ref)
     return;
-  const [u] = isUuid2(ref) ? await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref}` : await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref}`;
+  const [u] = isUuid4(ref) ? await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref}` : await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref}`;
   return u;
 }
 async function nextInvNo(tx, tenantId) {
@@ -372,7 +1500,7 @@ async function nextInvNo(tx, tenantId) {
       return no;
   }
 }
-async function event(tx, ctx, unitId, e) {
+async function event2(tx, ctx, unitId, e) {
   await tx`insert into wh.unit_events (tenant_id, unit_id, kind, doc_id, from_condition, to_condition, from_warehouse, to_warehouse, reason, photo, user_id)
     values (${ctx.tenantId}, ${unitId}, ${e.kind}, ${e.doc_id ?? null}, ${e.from_condition ?? null}, ${e.to_condition ?? null},
             ${e.from_warehouse ?? null}, ${e.to_warehouse ?? null}, ${e.reason ?? null}, ${e.photo ?? null}, ${ctx.userId})`;
@@ -403,7 +1531,7 @@ async function onPost(tx, ctx, d) {
         const [u] = await tx`insert into wh.units (tenant_id, item_id, inv_no, serial_no, condition, warehouse_id, cost, created_doc_id)
           values (${ctx.tenantId}, ${item.item_id}, ${inv}, ${s.serial_no ?? null}, ${condition}, ${d.warehouse_to},
                   ${base + (k < total - base * n ? 1 : 0)}, ${d.id}) returning id`;
-        await event(tx, ctx, u.id, { kind: "created", doc_id: d.id, to_condition: condition, to_warehouse: d.warehouse_to });
+        await event2(tx, ctx, u.id, { kind: "created", doc_id: d.id, to_condition: condition, to_warehouse: d.warehouse_to });
       }
     } else if (OUT_TYPES.includes(d.type)) {
       if (!Array.isArray(spec) || spec.length !== n)
@@ -421,11 +1549,11 @@ async function onPost(tx, ctx, d) {
           throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u043D\u0435 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u0435`);
         if (d.type === "transfer") {
           await tx`update wh.units set warehouse_id = ${transit} where id = ${id}`;
-          await event(tx, ctx, id, { kind: "moved", doc_id: d.id, from_warehouse: u.warehouse_id, to_warehouse: transit });
+          await event2(tx, ctx, id, { kind: "moved", doc_id: d.id, from_warehouse: u.warehouse_id, to_warehouse: transit });
         } else {
           const to = d.type === "write_off" ? "written_off" : "returned";
           await tx`update wh.units set condition = ${to}, warehouse_id = null where id = ${id}`;
-          await event(tx, ctx, id, { kind: to, doc_id: d.id, from_condition: u.condition, to_condition: to, from_warehouse: u.warehouse_id });
+          await event2(tx, ctx, id, { kind: to, doc_id: d.id, from_condition: u.condition, to_condition: to, from_warehouse: u.warehouse_id });
         }
       }
     }
@@ -442,11 +1570,11 @@ async function onCancel(tx, ctx, d) {
   for (const e of evs) {
     if (e.kind === "created") {
       await tx`update wh.units set condition = 'voided', warehouse_id = null where id = ${e.unit_id}`;
-      await event(tx, ctx, e.unit_id, { kind: "cancelled", doc_id: d.id, from_condition: e.to_condition, to_condition: "voided", from_warehouse: e.to_warehouse });
+      await event2(tx, ctx, e.unit_id, { kind: "cancelled", doc_id: d.id, from_condition: e.to_condition, to_condition: "voided", from_warehouse: e.to_warehouse });
     } else {
       const cond = e.from_condition ?? undefined;
       await tx`update wh.units set warehouse_id = ${e.from_warehouse}, condition = coalesce(${cond ?? null}, condition) where id = ${e.unit_id}`;
-      await event(tx, ctx, e.unit_id, {
+      await event2(tx, ctx, e.unit_id, {
         kind: "cancelled",
         doc_id: d.id,
         from_condition: e.to_condition,
@@ -470,19 +1598,19 @@ async function onTransferReceive(tx, ctx, transfer, receiveDocId, received, ship
   }
   for (const e of evs) {
     await tx`update wh.units set warehouse_id = ${transfer.warehouse_to} where id = ${e.unit_id}`;
-    await event(tx, ctx, e.unit_id, { kind: "moved", doc_id: receiveDocId, from_warehouse: e.to_warehouse, to_warehouse: transfer.warehouse_to });
+    await event2(tx, ctx, e.unit_id, { kind: "moved", doc_id: receiveDocId, from_warehouse: e.to_warehouse, to_warehouse: transfer.warehouse_to });
   }
 }
 async function listUnits(sql, ctx, q) {
   requireRole(ctx, "cashier");
   const wid = q.get("warehouse_id"), cond = q.get("condition"), item = q.get("item");
-  if (wid && !isUuid2(wid))
+  if (wid && !isUuid4(wid))
     throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   if (cond && ![...ACTIVE, ...GONE, "active"].includes(cond))
     throw new HttpError(400, "bad_condition", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435");
   let itemId = null;
   if (item) {
-    const [it] = isUuid2(item) ? await sql`select id from core.items where tenant_id = ${ctx.tenantId} and id = ${item}` : await sql`select id from core.items where tenant_id = ${ctx.tenantId} and code = ${item}`;
+    const [it] = isUuid4(item) ? await sql`select id from core.items where tenant_id = ${ctx.tenantId} and id = ${item}` : await sql`select id from core.items where tenant_id = ${ctx.tenantId} and code = ${item}`;
     if (!it)
       throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
     itemId = it.id;
@@ -493,7 +1621,9 @@ async function listUnits(sql, ctx, q) {
   const rows = await sql`
     select u.id, u.inv_no, u.serial_no, u.condition, u.warehouse_id, w.name as warehouse, w.kind as warehouse_kind, u.cost, u.warranty_until,
       u.photo is not null as has_photo, u.item_id, i.code, i.name, u.note,
-      (select max(e.at) from wh.unit_events e where e.unit_id = u.id) as last_event
+      (select max(e.at) from wh.unit_events e where e.unit_id = u.id) as last_event,
+      (select concat_ws(', ', us.name, s.name) from wh.issue_lines l join wh.issues x on x.id = l.issue_id left join core.users us on us.id = x.user_id
+         left join wh.sites s on s.id = x.site_id where l.unit_id = u.id and l.closed_at is null) as holder
     from wh.units u join core.items i on i.id = u.item_id left join wh.warehouses w on w.id = u.warehouse_id
     where u.tenant_id = ${ctx.tenantId} and u.condition <> 'voided'
       and (${itemId}::uuid is null or u.item_id = ${itemId}::uuid)
@@ -544,6 +1674,7 @@ async function getUnit(sql, ctx, ref) {
     meter: u.meter == null ? null : Number(u.meter),
     meter_unit: u.meter_unit,
     open_repair: u.open_repair_id ? { id: u.open_repair_id, number: Number(u.open_repair_number) } : null,
+    holder: await holderOfUnit(sql, u.id),
     ...seeCost ? { cost: u.cost == null ? null : Number(u.cost) } : {},
     events: events.map((e) => ({
       id: String(e.id),
@@ -575,7 +1706,7 @@ async function eventPhoto(sql, ctx, unitRef, eventId) {
 function checkPhoto(p) {
   if (p === undefined || p === null)
     return null;
-  if (typeof p !== "string" || p.length > 400000 || !PHOTO.test(p))
+  if (typeof p !== "string" || p.length > 400000 || !PHOTO3.test(p))
     throw new HttpError(400, "bad_photo", "\u0424\u043E\u0442\u043E: JPEG, PNG \u0438\u043B\u0438 WebP \u0434\u043E 300 \u041A\u0411");
   return p;
 }
@@ -596,7 +1727,7 @@ async function changeCondition(sql, ctx, ref, b) {
     if (u.condition === b.condition)
       return { id: u.id, condition: u.condition, already: true };
     await tx`update wh.units set condition = ${b.condition} where id = ${u.id}`;
-    await event(tx, ctx, u.id, { kind: "condition", from_condition: u.condition, to_condition: b.condition, reason: b.reason.trim(), photo });
+    await event2(tx, ctx, u.id, { kind: "condition", from_condition: u.condition, to_condition: b.condition, reason: b.reason.trim(), photo });
     await audit(tx, {
       tenantId: ctx.tenantId,
       userId: ctx.userId,
@@ -652,7 +1783,7 @@ async function updateUnit(sql, ctx, ref, b) {
       attrs = ${JSON.stringify("attrs" in set ? set.attrs : typeof u.attrs === "string" ? JSON.parse(u.attrs) : u.attrs)}::text::jsonb
       where id = ${u.id}`;
     const fields = Object.keys(set).map((k) => ({ serial_no: "\u0441\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440", note: "\u0437\u0430\u043C\u0435\u0442\u043A\u0430", warranty_until: "\u0433\u0430\u0440\u0430\u043D\u0442\u0438\u044F", photo: "\u0444\u043E\u0442\u043E", attrs: "\u0445\u0430\u0440\u0430\u043A\u0442\u0435\u0440\u0438\u0441\u0442\u0438\u043A\u0438" })[k]);
-    await event(tx, ctx, u.id, { kind: "edited", reason: "\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u043E: " + fields.join(", ") });
+    await event2(tx, ctx, u.id, { kind: "edited", reason: "\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u043E: " + fields.join(", ") });
     return { id: u.id };
   });
 }
@@ -686,25 +1817,26 @@ async function writeOffUnit(sql, ctx, ref, b) {
     return { id: u.id, doc_id: d.id, doc_number: d.number, condition: "written_off" };
   });
 }
-var isUuid2 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s), ACTIVE, GONE, IN_TYPES, OUT_TYPES, PHOTO;
+var isUuid4 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s), ACTIVE, GONE, IN_TYPES, OUT_TYPES, PHOTO3;
 var init_units = __esm(() => {
   init_db();
   init_auth();
   init_qty();
+  init_issues();
   ACTIVE = ["new", "used", "needs_repair", "in_repair", "broken"];
   GONE = ["written_off", "returned", "voided"];
   IN_TYPES = ["receipt", "opening", "surplus"];
   OUT_TYPES = ["write_off", "return_to_supplier", "transfer"];
-  PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+  PHOTO3 = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 });
 
 // src/wh/docs.ts
 async function resolveItem(tx, tenantId, ref) {
-  const rows = isUuid3(ref) ? await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and id = ${ref}` : await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and code = ${ref}`;
+  const rows = isUuid5(ref) ? await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and id = ${ref}` : await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and code = ${ref}`;
   return rows[0];
 }
 async function getWarehouse(tx, tenantId, id) {
-  if (!isUuid3(id))
+  if (!isUuid5(id))
     return;
   const [w] = await tx`select id, company_id, kind from wh.warehouses where tenant_id = ${tenantId} and id = ${id}`;
   return w;
@@ -740,7 +1872,7 @@ async function createDraft(sql, ctx, body) {
       throw new HttpError(400, "cross_company", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u043C\u0435\u0436\u0434\u0443 \u044E\u0440\u043B\u0438\u0446\u0430\u043C\u0438 \u043E\u0444\u043E\u0440\u043C\u043B\u044F\u0435\u0442\u0441\u044F \u0432\u043D\u0443\u0442\u0440\u0435\u043D\u043D\u0435\u0439 \u043F\u0440\u043E\u0434\u0430\u0436\u0435\u0439 (\u044D\u0442\u0430\u043F 3)");
     let partnerId = null;
     if (t === "receipt" || t === "return_to_supplier") {
-      if (!isUuid3(body.partner_id))
+      if (!isUuid5(body.partner_id))
         throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A");
       const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${body.partner_id}`;
       if (!p)
@@ -805,7 +1937,7 @@ async function createDraft(sql, ctx, body) {
   });
 }
 async function lockDoc(tx, tenantId, id) {
-  if (!isUuid3(id))
+  if (!isUuid5(id))
     throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [d] = await tx`select * from wh.docs where tenant_id = ${tenantId} and id = ${id} for update`;
   if (!d)
@@ -995,7 +2127,7 @@ async function receiveTransfer(sql, ctx, id, received) {
     return { id: rd.id, shortage_cost: shortage };
   });
 }
-var MANUAL_TYPES, isUuid3 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var MANUAL_TYPES, isUuid5 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var init_docs = __esm(() => {
   init_db();
   init_auth();
@@ -1541,6 +2673,65 @@ create table wh.repair_parts (
 create index on wh.repair_parts (doc_id);
 `;
 
+// migrations/007_issues.sql
+var _007_issues_default = `-- \u0412\u044B\u0434\u0430\u0447\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0438 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430\u043C \u0438 \u043D\u0430 \u043E\u0431\u044A\u0435\u043A\u0442\u044B \u0441 \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u043E\u043C. \u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043E\u0441\u0442\u0430\u0451\u0442\u0441\u044F \u043D\u0430 \u043E\u0441\u0442\u0430\u0442\u043A\u0435 \u0441\u0432\u043E\u0435\u0433\u043E \u0441\u043A\u043B\u0430\u0434\u0430, \u0443 \u043D\u0435\u0451 \u043F\u043E\u044F\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u0434\u0435\u0440\u0436\u0430\u0442\u0435\u043B\u044C.
+alter table wh.unit_events drop constraint unit_events_kind_check;
+alter table wh.unit_events add constraint unit_events_kind_check
+  check (kind in ('created','moved','condition','written_off','returned','cancelled','edited','repair','meter','issued','back','lost'));
+alter table wh.unit_events add column issue_id uuid;
+
+create table wh.sites (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  name text not null check (length(name) between 1 and 200),
+  address text,
+  partner_id uuid,
+  active boolean not null default true,
+  created_at timestamptz not null default now(),
+  unique (tenant_id, id),
+  foreign key (tenant_id, partner_id) references core.partners(tenant_id, id)
+);
+create unique index sites_name on wh.sites (tenant_id, lower(name));
+
+create table wh.issues (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  number bigint not null,
+  user_id uuid references core.users(id),
+  site_id uuid references wh.sites(id),
+  due_back date,
+  note text,
+  from_issue_id uuid references wh.issues(id),
+  status text not null default 'open' check (status in ('open','closed')),
+  issued_by uuid,
+  issued_at timestamptz not null default now(),
+  ack_at timestamptz,
+  closed_at timestamptz,
+  unique (tenant_id, number),
+  check (user_id is not null or site_id is not null)
+);
+create index on wh.issues (tenant_id, status, issued_at);
+create index on wh.issues (tenant_id, user_id) where user_id is not null;
+create index on wh.issues (tenant_id, site_id) where site_id is not null;
+
+create table wh.issue_lines (
+  id bigserial primary key,
+  issue_id uuid not null references wh.issues(id),
+  unit_id uuid not null references wh.units(id),
+  warehouse_id uuid references wh.warehouses(id),
+  closed_at timestamptz,
+  close_kind text check (close_kind in ('returned','transferred','lost')),
+  return_condition text,
+  return_note text,
+  return_photo text check (return_photo is null or (length(return_photo) <= 400000 and return_photo ~ '^data:image/(jpeg|png|webp);base64,')),
+  closed_by uuid,
+  repair_id uuid references wh.repairs(id),
+  unique (issue_id, unit_id),
+  check ((closed_at is null) = (close_kind is null))
+);
+create unique index issue_lines_one_open on wh.issue_lines (unit_id) where closed_at is null;
+`;
+
 // src/migrate.ts
 var MIGRATIONS = [
   ["001_core.sql", _001_core_default],
@@ -1548,7 +2739,8 @@ var MIGRATIONS = [
   ["003_reports.sql", _003_reports_default],
   ["004_purchasing.sql", _004_purchasing_default],
   ["005_units.sql", _005_units_default],
-  ["006_repairs.sql", _006_repairs_default]
+  ["006_repairs.sql", _006_repairs_default],
+  ["007_issues.sql", _007_issues_default]
 ];
 async function migrate(sql) {
   await sql.unsafe(`create table if not exists public.schema_migrations (name text primary key, applied_at timestamptz not null default now())`);
@@ -2071,7 +3263,7 @@ init_auth();
 init_qty();
 init_ledger();
 init_docs();
-var isUuid4 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var isUuid6 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 async function startCount(sql, ctx, body) {
   requireRole(ctx, "storekeeper");
   return sql.begin(async (tx) => {
@@ -2087,7 +3279,7 @@ async function startCount(sql, ctx, body) {
   });
 }
 async function lockCount(tx, tenantId, id) {
-  if (!isUuid4(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
   const [c] = await tx`select * from wh.counts where tenant_id = ${tenantId} and id = ${id} for update`;
   if (!c)
@@ -2347,7 +3539,7 @@ async function turnover(sql, ctx, q) {
 init_auth();
 init_qty();
 init_docs();
-var TZ = process.env.ERP_TZ ?? "Asia/Baku";
+var TZ3 = process.env.ERP_TZ ?? "Asia/Baku";
 function date(q, key, required) {
   const v = q.get(key);
   if (!v) {
@@ -2547,11 +3739,11 @@ async function expiring(sql, ctx, q) {
   const seeCost = canSeeCost(ctx);
   const rows = await sql`
     select w.name as warehouse, i.code, i.name, b.lot_no, b.expires_at, s.qty, b.unit_cost,
-           (b.expires_at - (now() at time zone ${TZ})::date) as days_left
+           (b.expires_at - (now() at time zone ${TZ3})::date) as days_left
     from wh.batch_stock s join wh.batches b on b.id = s.batch_id join core.items i on i.id = s.item_id
     join wh.warehouses w on w.id = s.warehouse_id
     where s.tenant_id = ${ctx.tenantId} and s.qty > 0 and b.expires_at is not null
-      and b.expires_at <= (now() at time zone ${TZ})::date + ${days}::int
+      and b.expires_at <= (now() at time zone ${TZ3})::date + ${days}::int
       and (${wh}::uuid is null or s.warehouse_id = ${wh}::uuid)
     order by b.expires_at, w.name, i.code`;
   return rows.map((r) => ({
@@ -2925,7 +4117,7 @@ function money(s) {
     throw new HttpError(400, "bad_price", `\u041D\u0435\u0432\u0435\u0440\u043D\u0430\u044F \u0446\u0435\u043D\u0430: ${s}`);
   return Math.round(n * 100);
 }
-function day(s) {
+function day3(s) {
   if (/^\d+(\.\d+)?$/.test(s))
     return new Date(Date.UTC(1899, 11, 30) + Number(s) * 86400000).toISOString();
   const m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
@@ -2990,7 +4182,7 @@ async function importFile(sql, ctx, b) {
   }
   if (!recs.items && !recs.recipes && !recs.stock)
     throw new HttpError(400, "no_sheets", "\u0412 \u0444\u0430\u0439\u043B\u0435 \u043D\u0435\u0442 \u043B\u0438\u0441\u0442\u043E\u0432 \xAB\u0422\u043E\u0432\u0430\u0440\u044B\xBB, \xAB\u0422\u0435\u0445. \u043A\u0430\u0440\u0442\u044B\xBB \u0438\u043B\u0438 \xAB\u041E\u0441\u0442\u0430\u0442\u043A\u0438\xBB");
-  const docDate = b.doc_date ? day(b.doc_date) : new Date().toISOString();
+  const docDate = b.doc_date ? day3(b.doc_date) : new Date().toISOString();
   const run = async (tx) => {
     const summary = { items_created: 0, items_skipped: 0, recipes: 0, stock_lines: 0, opening_doc_id: null };
     const err = (sheet, row, e) => errors.push({ sheet, row, message: e instanceof HttpError ? e.message : String(e?.message ?? e) });
@@ -3044,7 +4236,7 @@ async function importFile(sql, ctx, b) {
         const [has] = await tx`select 1 from wh.recipes where item_id = ${item.id}`;
         const from = rows.find((r) => r.v.valid_from)?.v.valid_from;
         await putRecipe(tx, ctx, dish, {
-          valid_from: from ? day(from) : has ? new Date().toISOString() : "2000-01-01T00:00:00Z",
+          valid_from: from ? day3(from) : has ? new Date().toISOString() : "2000-01-01T00:00:00Z",
           yield_qty: qty(rows.find((r) => r.v.yield)?.v.yield ?? "1"),
           lines: rows.map((r) => ({ item: r.v.component, qty_net: qty(r.v.net), qty_gross: r.v.gross ? qty(r.v.gross) : undefined }))
         });
@@ -3139,7 +4331,7 @@ function importTemplate() {
 // src/core/lists.ts
 init_auth();
 init_qty();
-var isUuid5 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var isUuid7 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var limitOf = (q, def = 100, max = 500) => {
   const n = Number(q.get("limit") ?? def);
   if (!Number.isInteger(n) || n < 1 || n > max)
@@ -3208,7 +4400,7 @@ async function items(sql, ctx, q) {
 }
 async function recipe(sql, ctx, itemId) {
   requireRole(ctx, "cashier");
-  if (!isUuid5(itemId))
+  if (!isUuid7(itemId))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [r] = await sql`select r.id, r.valid_from, r.yield_qty from wh.recipes r
     where r.tenant_id = ${ctx.tenantId} and r.item_id = ${itemId} and r.valid_from <= now()
@@ -3238,7 +4430,7 @@ async function docList(sql, ctx, q, onlyId = null) {
     throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
   if (status && !["draft", "posted", "cancelled", "held"].includes(status))
     throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
-  if (wh && !isUuid5(wh))
+  if (wh && !isUuid7(wh))
     throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const before = q.get("before") ? Number(q.get("before")) : null;
   if (before !== null && !Number.isSafeInteger(before))
@@ -3274,7 +4466,7 @@ async function docList(sql, ctx, q, onlyId = null) {
 }
 async function docGet(sql, ctx, id) {
   requireRole(ctx, "cashier");
-  if (!isUuid5(id))
+  if (!isUuid7(id))
     throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [d] = await docList(sql, ctx, new URLSearchParams({ limit: "1" }), id);
   if (!d)
@@ -3317,7 +4509,7 @@ async function countList(sql, ctx, q) {
 async function stockRules(sql, ctx, q) {
   requireRole(ctx, "cashier");
   const wh = q.get("warehouse_id");
-  if (wh && !isUuid5(wh))
+  if (wh && !isUuid7(wh))
     throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return sql`select r.warehouse_id, w.name as warehouse, r.item_id, i.code, i.name, r.min_qty, r.max_qty
     from wh.stock_rules r join wh.warehouses w on w.id = r.warehouse_id join core.items i on i.id = r.item_id
@@ -3330,645 +4522,10 @@ init_auth();
 init_qty();
 init_docs();
 init_units();
-
-// src/wh/repairs.ts
-init_db();
-init_auth();
-init_qty();
-init_docs();
-init_units();
-var TZ2 = process.env.ERP_TZ ?? "Asia/Baku";
-var isUuid6 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
-var isDate = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
-var PHOTO2 = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
-var OPEN = ["open", "in_work"];
-var RESULT = ["new", "used", "broken"];
-var METER = /^\d{1,12}(\.\d)?$/;
-function photoOf(p) {
-  if (p === undefined || p === null)
-    return null;
-  if (typeof p !== "string" || p.length > 400000 || !PHOTO2.test(p))
-    throw new HttpError(400, "bad_photo", "\u0424\u043E\u0442\u043E: JPEG, PNG \u0438\u043B\u0438 WebP \u0434\u043E 300 \u041A\u0411");
-  return p;
-}
-function text(v, name, max, required = false) {
-  if (v === undefined || v === null || typeof v === "string" && !v.trim()) {
-    if (required)
-      throw new HttpError(400, "no_" + name, name === "problem" ? "\u041E\u043F\u0438\u0448\u0438\u0442\u0435 \u043D\u0435\u0438\u0441\u043F\u0440\u0430\u0432\u043D\u043E\u0441\u0442\u044C \u0438\u043B\u0438 \u0440\u0430\u0431\u043E\u0442\u0443" : "\u0417\u0430\u043F\u043E\u043B\u043D\u0438\u0442\u0435 \u043F\u043E\u043B\u0435 " + name);
-    return null;
-  }
-  if (typeof v !== "string" || v.length > max)
-    throw new HttpError(400, "bad_" + name, `\u041F\u043E\u043B\u0435 ${name}: \u0442\u0435\u043A\u0441\u0442 \u0434\u043E ${max} \u0437\u043D\u0430\u043A\u043E\u0432`);
-  return v.trim();
-}
-function meterOf(v) {
-  if (v === undefined || v === null || v === "")
-    return null;
-  const s = String(v).trim().replace(",", ".");
-  if (!METER.test(s))
-    throw new HttpError(400, "bad_meter", "\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430: \u0447\u0438\u0441\u043B\u043E, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 1250 \u0438\u043B\u0438 1250.5");
-  return s;
-}
-var day2 = (d) => d instanceof Date ? d.toISOString().slice(0, 10) : d ?? null;
-var num = (v) => v == null ? null : Number(v);
-async function unitFor(tx, tenantId, ref, lock = false) {
-  if (typeof ref !== "string" || !ref)
-    throw new HttpError(400, "no_unit", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D\u0430 \u0435\u0434\u0438\u043D\u0438\u0446\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0438");
-  const [u] = isUuid6(ref) ? lock ? await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref} for update` : await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref}` : lock ? await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref} for update` : await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref}`;
-  if (!u || u.condition === "voided")
-    throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-  return u;
-}
-async function nextNumber(tx, tenantId) {
-  const [c] = await tx`insert into core.counters (tenant_id, key, value) values (${tenantId}, 'repair', 1)
-    on conflict (tenant_id, key) do update set value = core.counters.value + 1 returning value`;
-  return Number(c.value);
-}
-async function unitEvent(tx, ctx, unitId, repairId, e) {
-  await tx`insert into wh.unit_events (tenant_id, unit_id, kind, from_condition, to_condition, reason, photo, user_id, repair_id)
-    values (${ctx.tenantId}, ${unitId}, ${e.kind}, ${e.from ?? null}, ${e.to ?? null}, ${e.reason}, ${e.photo ?? null}, ${ctx.userId}, ${repairId})`;
-}
-async function setCondition(tx, ctx, u, repairId, to, reason, photo) {
-  if (u.condition === to) {
-    await unitEvent(tx, ctx, u.id, repairId, { kind: "repair", reason, photo });
-    return;
-  }
-  await tx`update wh.units set condition = ${to} where id = ${u.id}`;
-  await unitEvent(tx, ctx, u.id, repairId, { kind: "repair", from: u.condition, to, reason, photo });
-  u.condition = to;
-}
-async function performerOf(tx, ctx, b) {
-  const performer = b?.performer ?? null;
-  if (performer === null)
-    return { performer: null, master_id: null, partner_id: null };
-  if (!["own", "contractor"].includes(performer))
-    throw new HttpError(400, "bad_performer", "\u041A\u0442\u043E \u0447\u0438\u043D\u0438\u0442: \u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440 \u0438\u043B\u0438 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A");
-  if (performer === "own") {
-    if (b.master_id == null)
-      return { performer, master_id: null, partner_id: null };
-    if (!isUuid6(b.master_id))
-      throw new HttpError(400, "bad_master", "\u041C\u0430\u0441\u0442\u0435\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-    const [m] = await tx`select id from core.users where tenant_id = ${ctx.tenantId} and id = ${b.master_id}`;
-    if (!m)
-      throw new HttpError(400, "bad_master", "\u041C\u0430\u0441\u0442\u0435\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-    return { performer, master_id: m.id, partner_id: null };
-  }
-  if (!isUuid6(b.partner_id))
-    throw new HttpError(400, "no_partner", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A\u0430");
-  const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
-  if (!p)
-    throw new HttpError(400, "no_partner", "\u041F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  return { performer, master_id: null, partner_id: p.id };
-}
-async function lockRepair(tx, ctx, id) {
-  if (!isUuid6(id))
-    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-  const [r] = await tx`select * from wh.repairs where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
-  if (!r)
-    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-  return r;
-}
-async function openRepairOf(tx, unitId) {
-  const [r] = await tx`select number from wh.repairs where unit_id = ${unitId} and status in ('open','in_work')`;
-  return r ? Number(r.number) : null;
-}
-async function createRepair(sql, ctx, b) {
-  requireRole(ctx, "storekeeper");
-  const kind = b?.kind ?? "repair";
-  if (!["repair", "maintenance"].includes(kind))
-    throw new HttpError(400, "bad_kind", "\u0412\u0438\u0434 \u0437\u0430\u044F\u0432\u043A\u0438: \u0440\u0435\u043C\u043E\u043D\u0442 \u0438\u043B\u0438 \u0422\u041E");
-  const photo = photoOf(b?.photo);
-  if (b?.due_on != null && !isDate(b.due_on))
-    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
-  return inTx(sql, async (tx) => {
-    const u = await unitFor(tx, ctx.tenantId, b?.unit, true);
-    if (!ACTIVE.includes(u.condition))
-      throw new HttpError(409, "unit_gone", `${u.inv_no} \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430`);
-    const busy = await openRepairOf(tx, u.id);
-    if (busy)
-      throw new HttpError(409, "repair_open", `\u041F\u043E ${u.inv_no} \u0443\u0436\u0435 \u043E\u0442\u043A\u0440\u044B\u0442\u0430 \u0437\u0430\u044F\u0432\u043A\u0430 \u2116${busy}`);
-    let plan = null;
-    if (kind === "maintenance") {
-      if (!isUuid6(b?.plan_id))
-        throw new HttpError(400, "no_plan", "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0438\u0434 \u0422\u041E \u0438\u0437 \u0433\u0440\u0430\u0444\u0438\u043A\u0430");
-      [plan] = await tx`select * from wh.maint_plans where tenant_id = ${ctx.tenantId} and id = ${b.plan_id}`;
-      if (!plan || plan.item_id !== u.item_id)
-        throw new HttpError(400, "no_plan", "\u042D\u0442\u043E\u0442 \u0432\u0438\u0434 \u0422\u041E \u043D\u0435 \u043E\u0442\u043D\u043E\u0441\u0438\u0442\u0441\u044F \u043A \u044D\u0442\u043E\u0439 \u0442\u0435\u0445\u043D\u0438\u043A\u0435");
-      if (!plan.active)
-        throw new HttpError(409, "plan_off", "\u042D\u0442\u043E\u0442 \u0432\u0438\u0434 \u0422\u041E \u0432\u044B\u043A\u043B\u044E\u0447\u0435\u043D");
-    } else if (b?.plan_id != null)
-      throw new HttpError(400, "bad_plan", "\u0413\u0440\u0430\u0444\u0438\u043A \u0422\u041E \u0443\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0443 \u0437\u0430\u044F\u0432\u043A\u0438 \u043D\u0430 \u0422\u041E");
-    const problem = text(b?.problem, "problem", 2000, kind === "repair") ?? plan.name;
-    const who = await performerOf(tx, ctx, b);
-    const [w] = await tx`select (${u.warranty_until}::date >= (now() at time zone ${TZ2})::date) as ok`;
-    const number = await nextNumber(tx, ctx.tenantId);
-    const [r] = await tx`insert into wh.repairs (tenant_id, number, unit_id, kind, plan_id, problem, photo, performer, master_id, partner_id, due_on,
-        under_warranty, prev_condition, created_by)
-      values (${ctx.tenantId}, ${number}, ${u.id}, ${kind}, ${plan?.id ?? null}, ${problem}, ${photo}, ${who.performer}, ${who.master_id}, ${who.partner_id},
-        ${b?.due_on ?? null}, ${!!w?.ok}, ${u.condition}, ${ctx.userId}) returning id`;
-    const label = (kind === "repair" ? "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442 \u2116" : "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0422\u041E \u2116") + number + ": " + problem;
-    if (kind === "repair" && !["needs_repair", "in_repair", "broken"].includes(u.condition))
-      await setCondition(tx, ctx, u, r.id, "needs_repair", label, photo);
-    else
-      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label, photo });
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "create",
-      objectType: "repair",
-      objectId: r.id,
-      after: { number, unit: u.inv_no, kind, problem }
-    });
-    return { id: r.id, number, under_warranty: !!w?.ok };
-  });
-}
-async function startRepair(sql, ctx, id, b) {
-  requireRole(ctx, "storekeeper");
-  if (b?.due_on != null && !isDate(b.due_on))
-    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
-  return inTx(sql, async (tx) => {
-    const r = await lockRepair(tx, ctx, id);
-    if (r.status !== "open")
-      throw new HttpError(409, "bad_status", r.status === "in_work" ? "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435" : "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
-    const who = b?.performer !== undefined ? await performerOf(tx, ctx, b) : { performer: r.performer, master_id: r.master_id, partner_id: r.partner_id };
-    if (!who.performer)
-      throw new HttpError(400, "no_performer", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435, \u043A\u0442\u043E \u0447\u0438\u043D\u0438\u0442: \u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440 \u0438\u043B\u0438 \u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A");
-    await tx`update wh.repairs set status = 'in_work', started_at = now(), performer = ${who.performer}, master_id = ${who.master_id},
-      partner_id = ${who.partner_id}, due_on = ${b?.due_on ?? day2(r.due_on)} where id = ${r.id}`;
-    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
-    const [p] = who.partner_id ? await tx`select name from core.partners where id = ${who.partner_id}` : [null];
-    const [m] = who.master_id ? await tx`select name from core.users where id = ${who.master_id}` : [null];
-    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u0432 \u0440\u0430\u0431\u043E\u0442\u0435: ${p ? "\u043F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A " + p.name : m ? "\u043C\u0430\u0441\u0442\u0435\u0440 " + m.name : "\u0441\u0432\u043E\u0439 \u043C\u0430\u0441\u0442\u0435\u0440"}`;
-    if (r.kind === "repair")
-      await setCondition(tx, ctx, u, r.id, "in_repair", label);
-    else
-      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label });
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "start",
-      objectType: "repair",
-      objectId: r.id,
-      after: { performer: who.performer, partner_id: who.partner_id, master_id: who.master_id }
-    });
-    return { id: r.id, status: "in_work" };
-  });
-}
-async function addParts(sql, ctx, id, b) {
-  requireRole(ctx, "storekeeper");
-  if (!Array.isArray(b?.lines) || !b.lines.length)
-    throw new HttpError(400, "no_lines", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438");
-  if (b.lines.length > 100)
-    throw new HttpError(400, "too_many_lines", "\u0411\u043E\u043B\u044C\u0448\u0435 100 \u0441\u0442\u0440\u043E\u043A");
-  return inTx(sql, async (tx) => {
-    const r = await lockRepair(tx, ctx, id);
-    if (!OPEN.includes(r.status))
-      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
-    const w = await getWarehouse(tx, ctx.tenantId, b.warehouse_id);
-    if (!w || w.kind === "transit")
-      throw new HttpError(400, "bad_warehouse", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434, \u043E\u0442\u043A\u0443\u0434\u0430 \u0431\u0435\u0440\u0443\u0442\u0441\u044F \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438");
-    for (const l of b.lines) {
-      const ref = l?.item;
-      const [it] = isUuid6(ref) ? await tx`select code, track_units from core.items where tenant_id = ${ctx.tenantId} and id = ${ref}` : await tx`select code, track_units from core.items where tenant_id = ${ctx.tenantId} and code = ${String(ref ?? "")}`;
-      if (it?.track_units)
-        throw new HttpError(400, "part_is_unit", `${it.code}: \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u0441 \u043D\u043E\u043C\u0435\u0440\u0430\u043C\u0438 \u043D\u0435\u043B\u044C\u0437\u044F \u0441\u043F\u0438\u0441\u0430\u0442\u044C \u043A\u0430\u043A \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u044C`);
-    }
-    await tx`insert into wh.reasons (tenant_id, code, name) values (${ctx.tenantId}, 'repair', '\u0417\u0430\u043F\u0447\u0430\u0441\u0442\u0438 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442') on conflict (tenant_id, code) do nothing`;
-    const [u] = await tx`select inv_no from wh.units where id = ${r.unit_id}`;
-    const d = await createDraft(tx, ctx, {
-      type: "write_off",
-      warehouse_from: w.id,
-      reason: "repair",
-      order_ref: `\u0420\u0435\u043C\u043E\u043D\u0442 \u2116${r.number}, ${u.inv_no}`,
-      lines: b.lines.map((l) => ({ item: l.item, qty: l.qty, pack_id: l.pack_id }))
-    });
-    await postDoc(tx, ctx, d.id);
-    await tx`insert into wh.repair_parts (repair_id, doc_id) values (${r.id}, ${d.id})`;
-    return { id: r.id, doc_id: d.id, doc_number: d.number };
-  });
-}
-async function finishRepair(sql, ctx, id, b) {
-  requireRole(ctx, "storekeeper");
-  const result = text(b?.result, "result", 2000, false);
-  const cond = b?.condition ?? "used";
-  if (!RESULT.includes(cond))
-    throw new HttpError(400, "bad_condition", "\u041F\u043E\u0441\u043B\u0435 \u0440\u0435\u043C\u043E\u043D\u0442\u0430: \u043D\u043E\u0432\u043E\u0435, \u0431/\u0443 \u0438\u043B\u0438 \u043D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435");
-  const labor = b?.labor_cost ?? 0;
-  if (!Number.isSafeInteger(labor) || labor < 0)
-    throw new HttpError(400, "bad_amount", "\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C \u0440\u0430\u0431\u043E\u0442\u044B \u2014 \u0446\u0435\u043B\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u0433\u044F\u043F\u0438\u043A\u043E\u0432, \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
-  const meter = meterOf(b?.meter);
-  return inTx(sql, async (tx) => {
-    const r = await lockRepair(tx, ctx, id);
-    if (!OPEN.includes(r.status))
-      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
-    if (labor > 0 && r.performer === null)
-      throw new HttpError(400, "no_performer", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435, \u043A\u0442\u043E \u0434\u0435\u043B\u0430\u043B \u0440\u0430\u0431\u043E\u0442\u0443");
-    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
-    if (meter !== null && u.meter !== null && Number(meter) < Number(u.meter))
-      throw new HttpError(400, "meter_back", `\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043F\u0440\u0435\u0436\u043D\u0435\u0433\u043E (${Number(u.meter)})`);
-    await tx`update wh.repairs set status = 'done', finished_at = now(), started_at = coalesce(started_at, now()), labor_cost = ${labor},
-      result = ${result}, result_condition = ${cond}, meter = ${meter} where id = ${r.id}`;
-    if (meter !== null)
-      await tx`update wh.units set meter = ${meter} where id = ${u.id}`;
-    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0430` + (result ? ": " + result : "");
-    const to = r.kind === "maintenance" && b?.condition === undefined && ["new", "used"].includes(u.condition) ? u.condition : cond;
-    await setCondition(tx, ctx, u, r.id, to, label);
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "complete",
-      objectType: "repair",
-      objectId: r.id,
-      after: { condition: to, labor_cost: labor, meter }
-    });
-    return { id: r.id, status: "done", condition: to };
-  });
-}
-async function cancelRepair(sql, ctx, id, b) {
-  requireRole(ctx, "storekeeper");
-  const reason = text(b?.reason, "reason", 500, true);
-  return inTx(sql, async (tx) => {
-    const r = await lockRepair(tx, ctx, id);
-    if (!OPEN.includes(r.status))
-      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
-    const [parts] = await tx`select count(*)::int as n from wh.repair_parts p join wh.docs d on d.id = p.doc_id where p.repair_id = ${r.id} and d.status = 'posted'`;
-    if (parts.n)
-      throw new HttpError(409, "has_parts", "\u041F\u043E \u0437\u0430\u044F\u0432\u043A\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u044B \u0437\u0430\u043F\u0447\u0430\u0441\u0442\u0438: \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u0435 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u0438\u043B\u0438 \u0437\u0430\u043A\u0440\u043E\u0439\u0442\u0435 \u0437\u0430\u044F\u0432\u043A\u0443");
-    await tx`update wh.repairs set status = 'cancelled', finished_at = now(), cancel_reason = ${reason} where id = ${r.id}`;
-    const [u] = await tx`select * from wh.units where id = ${r.unit_id} for update`;
-    const [manual] = await tx`select 1 from wh.unit_events where unit_id = ${u.id} and kind = 'condition'
-      and id > (select min(id) from wh.unit_events where repair_id = ${r.id})`;
-    const label = `\u0417\u0430\u044F\u0432\u043A\u0430 \u2116${r.number} \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u0430: ${reason}`;
-    if (!manual && ACTIVE.includes(u.condition) && r.prev_condition && ACTIVE.includes(r.prev_condition))
-      await setCondition(tx, ctx, u, r.id, r.prev_condition, label);
-    else
-      await unitEvent(tx, ctx, u.id, r.id, { kind: "repair", reason: label });
-    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "cancel", objectType: "repair", objectId: r.id, after: { reason } });
-    return { id: r.id, status: "cancelled" };
-  });
-}
-async function updateRepair(sql, ctx, id, b) {
-  requireRole(ctx, "storekeeper");
-  if (b?.due_on != null && !isDate(b.due_on))
-    throw new HttpError(400, "bad_date", "\u0421\u0440\u043E\u043A: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
-  return inTx(sql, async (tx) => {
-    const r = await lockRepair(tx, ctx, id);
-    if (!OPEN.includes(r.status))
-      throw new HttpError(409, "bad_status", "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430\u043A\u0440\u044B\u0442\u0430");
-    const problem = b?.problem !== undefined ? text(b.problem, "problem", 2000, true) : r.problem;
-    const who = b?.performer !== undefined ? await performerOf(tx, ctx, b) : { performer: r.performer, master_id: r.master_id, partner_id: r.partner_id };
-    if (r.status === "in_work" && !who.performer)
-      throw new HttpError(400, "no_performer", "\u0423 \u0437\u0430\u044F\u0432\u043A\u0438 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u0438\u0441\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C");
-    await tx`update wh.repairs set problem = ${problem}, performer = ${who.performer}, master_id = ${who.master_id}, partner_id = ${who.partner_id},
-      due_on = ${b?.due_on !== undefined ? b.due_on : day2(r.due_on)} where id = ${r.id}`;
-    return { id: r.id };
-  });
-}
-var costSql = (sql) => sql`coalesce((select -sum(m.cost) from wh.repair_parts p join wh.docs d on d.id = p.doc_id join wh.moves m on m.doc_id = d.id
-      where p.repair_id = r.id and d.status = 'posted' and m.reverses is null), 0)`;
-async function listRepairs(sql, ctx, q) {
-  requireRole(ctx, "cashier");
-  const status = q.get("status"), unitRef = q.get("unit"), kind = q.get("kind"), partner = q.get("partner_id");
-  if (status && ![...OPEN, "done", "cancelled", "active"].includes(status))
-    throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
-  if (kind && !["repair", "maintenance"].includes(kind))
-    throw new HttpError(400, "bad_kind", "\u0412\u0438\u0434: repair \u0438\u043B\u0438 maintenance");
-  if (partner && !isUuid6(partner))
-    throw new HttpError(400, "bad_partner", "\u041F\u043E\u0434\u0440\u044F\u0434\u0447\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  let unitId = null;
-  if (unitRef)
-    unitId = (await unitFor(sql, ctx.tenantId, unitRef)).id;
-  const seeCost = canSeeCost(ctx);
-  const rows = await sql`
-    select r.id, r.number, r.kind, r.status, r.problem, r.performer, r.due_on, r.under_warranty, r.created_at, r.started_at, r.finished_at,
-      r.labor_cost, r.result_condition, u.id as unit_id, u.inv_no, u.serial_no, u.condition, i.name, i.code,
-      p.name as partner, us.name as master, mp.name as plan, ${costSql(sql)} as parts_cost,
-      (r.due_on is not null and r.status in ('open','in_work') and r.due_on < (now() at time zone ${TZ2})::date) as overdue
-    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
-      left join core.partners p on p.id = r.partner_id left join core.users us on us.id = r.master_id left join wh.maint_plans mp on mp.id = r.plan_id
-    where r.tenant_id = ${ctx.tenantId}
-      and (${status}::text is null or (${status}::text = 'active' and r.status in ('open','in_work')) or r.status = ${status}::text)
-      and (${kind}::text is null or r.kind = ${kind}::text)
-      and (${unitId}::uuid is null or r.unit_id = ${unitId}::uuid)
-      and (${partner}::uuid is null or r.partner_id = ${partner}::uuid)
-    order by (r.status in ('open','in_work')) desc, r.number desc limit 500`;
-  return rows.map((r) => ({
-    id: r.id,
-    number: Number(r.number),
-    kind: r.kind,
-    status: r.status,
-    problem: r.problem,
-    performer: r.performer,
-    partner: r.partner,
-    master: r.master,
-    plan: r.plan,
-    due_on: day2(r.due_on),
-    overdue: r.overdue,
-    under_warranty: r.under_warranty,
-    created_at: r.created_at,
-    started_at: r.started_at,
-    finished_at: r.finished_at,
-    result_condition: r.result_condition,
-    unit_id: r.unit_id,
-    inv_no: r.inv_no,
-    serial_no: r.serial_no,
-    condition: r.condition,
-    name: r.name,
-    code: r.code,
-    ...seeCost ? { labor_cost: Number(r.labor_cost), parts_cost: Number(r.parts_cost), total_cost: Number(r.labor_cost) + Number(r.parts_cost) } : {}
-  }));
-}
-async function getRepair(sql, ctx, id) {
-  requireRole(ctx, "cashier");
-  if (!isUuid6(id))
-    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-  const [r] = await sql`
-    select r.*, u.inv_no, u.serial_no, u.condition, u.meter as unit_meter, u.warranty_until, i.name, i.code, i.meter_unit,
-      p.name as partner, us.name as master, cu.name as created_by_name, mp.name as plan, ${costSql(sql)} as parts_cost
-    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
-      left join core.partners p on p.id = r.partner_id left join core.users us on us.id = r.master_id
-      left join core.users cu on cu.id = r.created_by left join wh.maint_plans mp on mp.id = r.plan_id
-    where r.tenant_id = ${ctx.tenantId} and r.id = ${id}`;
-  if (!r)
-    throw new HttpError(404, "not_found", "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-  const seeCost = canSeeCost(ctx);
-  const parts = await sql`
-    select d.id as doc_id, d.number as doc_number, d.status, w.name as warehouse, i.code, i.name, i.base_uom, l.qty_base,
-      (select -sum(m.cost) from wh.moves m where m.doc_id = d.id and m.item_id = l.item_id and m.reverses is null) as cost
-    from wh.repair_parts rp join wh.docs d on d.id = rp.doc_id join wh.doc_lines l on l.doc_id = d.id join core.items i on i.id = l.item_id
-      left join wh.warehouses w on w.id = d.warehouse_from
-    where rp.repair_id = ${r.id} order by d.number, l.line_no`;
-  return {
-    id: r.id,
-    number: Number(r.number),
-    kind: r.kind,
-    status: r.status,
-    problem: r.problem,
-    photo: r.photo,
-    performer: r.performer,
-    master_id: r.master_id,
-    master: r.master,
-    partner_id: r.partner_id,
-    partner: r.partner,
-    plan_id: r.plan_id,
-    plan: r.plan,
-    due_on: day2(r.due_on),
-    under_warranty: r.under_warranty,
-    created_at: r.created_at,
-    created_by: r.created_by_name,
-    started_at: r.started_at,
-    finished_at: r.finished_at,
-    result: r.result,
-    result_condition: r.result_condition,
-    meter: num(r.meter),
-    cancel_reason: r.cancel_reason,
-    unit: {
-      id: r.unit_id,
-      inv_no: r.inv_no,
-      serial_no: r.serial_no,
-      condition: r.condition,
-      name: r.name,
-      code: r.code,
-      meter: num(r.unit_meter),
-      meter_unit: r.meter_unit,
-      warranty_until: day2(r.warranty_until)
-    },
-    parts: parts.map((p) => ({
-      doc_id: p.doc_id,
-      doc_number: Number(p.doc_number),
-      status: p.status,
-      warehouse: p.warehouse,
-      code: p.code,
-      name: p.name,
-      unit: p.base_uom,
-      qty: p.qty_base,
-      ...seeCost ? { cost: p.status === "posted" ? Number(p.cost ?? 0) : 0 } : {}
-    })),
-    ...seeCost ? { labor_cost: Number(r.labor_cost), parts_cost: Number(r.parts_cost), total_cost: Number(r.labor_cost) + Number(r.parts_cost) } : {}
-  };
-}
-async function repairStats(sql, ctx, q) {
-  requireRole(ctx, "storekeeper");
-  const from = q.get("from"), to = q.get("to");
-  if (from && Number.isNaN(Date.parse(from)) || to && Number.isNaN(Date.parse(to)))
-    throw new HttpError(400, "bad_date", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u043F\u0435\u0440\u0438\u043E\u0434");
-  const rows = await sql`
-    select i.id, i.code, i.name,
-      (select count(*) from wh.units x where x.item_id = i.id and x.condition = any(${ACTIVE})) as units,
-      count(*) filter (where r.kind = 'repair') as repairs,
-      count(*) filter (where r.kind = 'maintenance') as maintenance,
-      count(distinct r.unit_id) filter (where r.kind = 'repair') as units_repaired,
-      avg(extract(epoch from (r.finished_at - r.created_at)) / 86400) filter (where r.kind = 'repair') as avg_days,
-      sum(r.labor_cost) as labor, sum(${costSql(sql)}) as parts,
-      count(*) filter (where r.result_condition = 'broken') as unrepairable
-    from wh.repairs r join wh.units u on u.id = r.unit_id join core.items i on i.id = u.item_id
-    where r.tenant_id = ${ctx.tenantId} and r.status = 'done'
-      and (${from}::timestamptz is null or r.finished_at >= ${from}::timestamptz)
-      and (${to}::timestamptz is null or r.finished_at <= ${to}::timestamptz)
-    group by i.id, i.code, i.name order by count(*) filter (where r.kind = 'repair') desc, i.name`;
-  return rows.map((r) => ({
-    item_id: r.id,
-    code: r.code,
-    name: r.name,
-    units: Number(r.units),
-    repairs: Number(r.repairs),
-    maintenance: Number(r.maintenance),
-    units_repaired: Number(r.units_repaired),
-    avg_days: r.avg_days == null ? null : Math.round(Number(r.avg_days) * 10) / 10,
-    unrepairable: Number(r.unrepairable),
-    labor_cost: Number(r.labor ?? 0),
-    parts_cost: Number(r.parts ?? 0),
-    total_cost: Number(r.labor ?? 0) + Number(r.parts ?? 0)
-  }));
-}
-function planFields(b, partial) {
-  const out = {};
-  if (!partial || b?.name !== undefined)
-    out.name = text(b?.name, "name", 200, true);
-  for (const k of ["every_days", "warn_days"])
-    if (b?.[k] !== undefined) {
-      if (b[k] !== null && (!Number.isSafeInteger(b[k]) || b[k] < (k === "warn_days" ? 0 : 1) || b[k] > 3650))
-        throw new HttpError(400, "bad_" + k, k === "every_days" ? "\u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0432 \u0434\u043D\u044F\u0445: \u043E\u0442 1 \u0434\u043E 3650" : "\u041F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0434\u0438\u0442\u044C \u0437\u0430: \u043E\u0442 0 \u0434\u043E 365 \u0434\u043D\u0435\u0439");
-      if (k === "warn_days" && b[k] === null)
-        throw new HttpError(400, "bad_warn_days", "\u041F\u0440\u0435\u0434\u0443\u043F\u0440\u0435\u0434\u0438\u0442\u044C \u0437\u0430: \u043E\u0442 0 \u0434\u043E 365 \u0434\u043D\u0435\u0439");
-      out[k] = b[k];
-    }
-  if (b?.every_meter !== undefined)
-    out.every_meter = b.every_meter === null ? null : meterOf(b.every_meter);
-  if (out.every_meter !== undefined && out.every_meter !== null && Number(out.every_meter) <= 0)
-    throw new HttpError(400, "bad_meter", "\u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u043F\u043E \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0443 \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
-  if (b?.active !== undefined) {
-    if (typeof b.active !== "boolean")
-      throw new HttpError(400, "bad_active", "active: \u0434\u0430 \u0438\u043B\u0438 \u043D\u0435\u0442");
-    out.active = b.active;
-  }
-  return out;
-}
-async function createPlan(sql, ctx, b) {
-  requireRole(ctx, "manager");
-  const f = planFields(b, false);
-  if (f.every_days == null && f.every_meter == null)
-    throw new HttpError(400, "no_interval", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B: \u0434\u043D\u0438 \u0438\u043B\u0438 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
-  return inTx(sql, async (tx) => {
-    const ref = b?.item;
-    const [it] = isUuid6(ref) ? await tx`select id, track_units from core.items where tenant_id = ${ctx.tenantId} and id = ${ref}` : await tx`select id, track_units from core.items where tenant_id = ${ctx.tenantId} and code = ${String(ref ?? "")}`;
-    if (!it)
-      throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-    if (!it.track_units)
-      throw new HttpError(400, "not_unit_item", "\u0413\u0440\u0430\u0444\u0438\u043A \u0422\u041E \u0441\u0442\u0430\u0432\u0438\u0442\u0441\u044F \u043D\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u0441 \u0443\u0447\u0451\u0442\u043E\u043C \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C");
-    if (b?.meter_unit !== undefined) {
-      if (b.meter_unit !== null && !["h", "km", "cycles"].includes(b.meter_unit))
-        throw new HttpError(400, "bad_meter_unit", "\u0421\u0447\u0451\u0442\u0447\u0438\u043A: \u043C\u043E\u0442\u043E\u0447\u0430\u0441\u044B, \u043A\u043C \u0438\u043B\u0438 \u0446\u0438\u043A\u043B\u044B");
-      await tx`update core.items set meter_unit = ${b.meter_unit} where id = ${it.id}`;
-    }
-    const [p] = await tx`insert into wh.maint_plans (tenant_id, item_id, name, every_days, every_meter, warn_days)
-      values (${ctx.tenantId}, ${it.id}, ${f.name}, ${f.every_days ?? null}, ${f.every_meter ?? null}, ${f.warn_days ?? 7}) returning id`;
-    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "create", objectType: "maint_plan", objectId: p.id, after: { ...f, item_id: it.id } });
-    return { id: p.id };
-  });
-}
-async function updatePlan(sql, ctx, id, b) {
-  requireRole(ctx, "manager");
-  if (!isUuid6(id))
-    throw new HttpError(404, "not_found", "\u0413\u0440\u0430\u0444\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  const f = planFields(b, true);
-  return inTx(sql, async (tx) => {
-    const [p] = await tx`select * from wh.maint_plans where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
-    if (!p)
-      throw new HttpError(404, "not_found", "\u0413\u0440\u0430\u0444\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-    const n = {
-      name: f.name ?? p.name,
-      every_days: "every_days" in f ? f.every_days : p.every_days,
-      every_meter: "every_meter" in f ? f.every_meter : p.every_meter,
-      warn_days: f.warn_days ?? p.warn_days,
-      active: f.active ?? p.active
-    };
-    if (n.every_days == null && n.every_meter == null)
-      throw new HttpError(400, "no_interval", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B: \u0434\u043D\u0438 \u0438\u043B\u0438 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
-    await tx`update wh.maint_plans set name = ${n.name}, every_days = ${n.every_days}, every_meter = ${n.every_meter}, warn_days = ${n.warn_days},
-      active = ${n.active} where id = ${p.id}`;
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "update",
-      objectType: "maint_plan",
-      objectId: p.id,
-      before: { name: p.name, every_days: p.every_days, every_meter: p.every_meter, active: p.active },
-      after: n
-    });
-    return { id: p.id };
-  });
-}
-async function listPlans(sql, ctx, q) {
-  requireRole(ctx, "cashier");
-  const item = q.get("item");
-  const rows = await sql`select p.id, p.name, p.every_days, p.every_meter, p.warn_days, p.active, p.item_id, i.code, i.name as item_name, i.meter_unit,
-      (select count(*) from wh.units u where u.item_id = p.item_id and u.condition = any(${ACTIVE})) as units
-    from wh.maint_plans p join core.items i on i.id = p.item_id
-    where p.tenant_id = ${ctx.tenantId} and (${item}::text is null or i.code = ${item}::text or i.id::text = ${item}::text)
-    order by p.active desc, i.name, p.name`;
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    every_days: r.every_days,
-    every_meter: num(r.every_meter),
-    warn_days: r.warn_days,
-    active: r.active,
-    item_id: r.item_id,
-    code: r.code,
-    item_name: r.item_name,
-    meter_unit: r.meter_unit,
-    units: Number(r.units)
-  }));
-}
-async function maintenanceDue(sql, ctx, q) {
-  requireRole(ctx, "cashier");
-  const wid = q.get("warehouse_id"), only = q.get("all") === "1" ? null : "due";
-  if (wid && !isUuid6(wid))
-    throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  const rows = await sql`
-    with base as (
-      select p.id as plan_id, p.name as plan, p.every_days, p.every_meter, p.warn_days, u.id as unit_id, u.inv_no, u.serial_no, u.condition, u.meter,
-        u.warehouse_id, w.name as warehouse, i.name, i.code, i.meter_unit,
-        last.finished_at as last_at, last.meter as last_meter, u.created_at,
-        (select r.id from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status in ('open','in_work')) as open_repair,
-        (select r.number from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status in ('open','in_work')) as open_number
-      from wh.maint_plans p join wh.units u on u.item_id = p.item_id join core.items i on i.id = u.item_id
-        left join wh.warehouses w on w.id = u.warehouse_id
-        left join lateral (select r.finished_at, r.meter from wh.repairs r where r.unit_id = u.id and r.plan_id = p.id and r.status = 'done'
-                           order by r.finished_at desc limit 1) last on true
-      where p.tenant_id = ${ctx.tenantId} and p.active and u.condition = any(${ACTIVE}) and u.condition <> 'broken'
-        and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)
-    ), calc as (
-      select b.*,
-        case when b.every_days is null then null
-             else ((coalesce(b.last_at, b.created_at) at time zone ${TZ2})::date + b.every_days) end as due_date,
-        case when b.every_meter is null then null else coalesce(b.last_meter, 0) + b.every_meter end as due_meter
-      from base b
-    )
-    select c.*, (now() at time zone ${TZ2})::date as today,
-      case when c.open_repair is not null then 'in_work'
-           when (c.due_date is not null and c.due_date < (now() at time zone ${TZ2})::date)
-             or (c.due_meter is not null and c.meter is not null and c.meter >= c.due_meter) then 'overdue'
-           when (c.due_date is not null and c.due_date - c.warn_days <= (now() at time zone ${TZ2})::date)
-             or (c.due_meter is not null and c.meter is not null and c.meter >= c.due_meter - c.every_meter * 0.1) then 'soon'
-           else 'ok' end as state
-    from calc c order by c.due_date nulls last, c.inv_no`;
-  const order = { overdue: 0, soon: 1, in_work: 2, ok: 3 };
-  return rows.filter((r) => !only || r.state !== "ok").sort((a, b) => order[a.state] - order[b.state]).map((r) => ({
-    plan_id: r.plan_id,
-    plan: r.plan,
-    unit_id: r.unit_id,
-    inv_no: r.inv_no,
-    serial_no: r.serial_no,
-    condition: r.condition,
-    name: r.name,
-    code: r.code,
-    warehouse: r.warehouse,
-    state: r.state,
-    due_date: day2(r.due_date),
-    due_meter: num(r.due_meter),
-    meter: num(r.meter),
-    meter_unit: r.meter_unit,
-    last_done: r.last_at,
-    open_repair_id: r.open_repair,
-    open_repair_number: r.open_number == null ? null : Number(r.open_number)
-  }));
-}
-async function setMeter(sql, ctx, ref, b) {
-  requireRole(ctx, "storekeeper");
-  const v = meterOf(b?.value);
-  if (v === null)
-    throw new HttpError(400, "bad_meter", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u0441\u0447\u0451\u0442\u0447\u0438\u043A\u0430");
-  return inTx(sql, async (tx) => {
-    const u = await unitFor(tx, ctx.tenantId, ref, true);
-    if (!ACTIVE.includes(u.condition))
-      throw new HttpError(409, "unit_gone", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430");
-    if (u.meter !== null && Number(v) < Number(u.meter))
-      throw new HttpError(400, "meter_back", `\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u0438\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043F\u0440\u0435\u0436\u043D\u0435\u0433\u043E (${Number(u.meter)})`);
-    await tx`update wh.units set meter = ${v} where id = ${u.id}`;
-    await tx`insert into wh.unit_events (tenant_id, unit_id, kind, reason, user_id)
-      values (${ctx.tenantId}, ${u.id}, 'meter', ${"\u0421\u0447\u0451\u0442\u0447\u0438\u043A: " + (u.meter === null ? "" : Number(u.meter) + " \u2192 ") + Number(v)}, ${ctx.userId})`;
-    return { id: u.id, meter: Number(v) };
-  });
-}
-async function dashboardCounts(sql, ctx, wid) {
-  const [t] = await sql`select
-      (select count(*) from wh.repairs r join wh.units u on u.id = r.unit_id where r.tenant_id = ${ctx.tenantId} and r.status in ('open','in_work')
-         and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)) as open_repairs,
-      (select count(*) from wh.repairs r join wh.units u on u.id = r.unit_id where r.tenant_id = ${ctx.tenantId} and r.status in ('open','in_work')
-         and r.due_on < (now() at time zone ${TZ2})::date and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)) as late_repairs`;
-  const due = await maintenanceDue(sql, ctx, new URLSearchParams(wid ? { warehouse_id: wid } : {}));
-  return { open_repairs: Number(t.open_repairs), late_repairs: Number(t.late_repairs), maint_overdue: due.filter((d) => d.state === "overdue").length };
-}
-
-// src/wh/purchasing.ts
-var isUuid7 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
-var TZ3 = process.env.ERP_TZ ?? "Asia/Baku";
+init_repairs();
+init_issues();
+var isUuid8 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var TZ4 = process.env.ERP_TZ ?? "Asia/Baku";
 var money2 = (v, what) => {
   if (!Number.isSafeInteger(v) || v < 0)
     throw new HttpError(400, "bad_price", `${what}: \u0446\u0435\u043B\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u0433\u044F\u043F\u0438\u043A\u043E\u0432, \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F`);
@@ -3977,7 +4534,7 @@ var money2 = (v, what) => {
 var dateOnly = (v) => v instanceof Date ? v.toISOString().slice(0, 10) : v == null ? null : String(v).slice(0, 10);
 async function updateItem(sql, ctx, id, b) {
   requireRole(ctx, "manager");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [before] = await tx`select id, name, sale_price, photo is not null as has_photo from core.items
@@ -4023,7 +4580,7 @@ async function updateItem(sql, ctx, id, b) {
 }
 async function itemDetail(sql, ctx, id) {
   requireRole(ctx, "cashier");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [it] = await sql`
     select i.id, i.code, i.name, i.kind, i.base_uom, i.sale_price, i.photo, i.track_units,
@@ -4105,7 +4662,7 @@ async function dashboard(sql, ctx, q) {
          where r.tenant_id = ${ctx.tenantId} and r.min_qty is not null and coalesce(b.qty, 0) < r.min_qty and (${wid}::uuid is null or r.warehouse_id = ${wid}::uuid)) as below_min,
       (select count(*) from wh.batch_stock s join wh.batches bt on bt.id = s.batch_id
          where s.tenant_id = ${ctx.tenantId} and s.qty > 0 and bt.expires_at is not null
-           and bt.expires_at <= (now() at time zone ${TZ3})::date + 3 and (${wid}::uuid is null or s.warehouse_id = ${wid}::uuid)) as expiring,
+           and bt.expires_at <= (now() at time zone ${TZ4})::date + 3 and (${wid}::uuid is null or s.warehouse_id = ${wid}::uuid)) as expiring,
       (select count(*) from wh.docs d where d.tenant_id = ${ctx.tenantId} and d.status = 'draft'
          and (${wid}::uuid is null or d.warehouse_from = ${wid}::uuid or d.warehouse_to = ${wid}::uuid)) as drafts,
       (select count(*) from wh.docs d where d.tenant_id = ${ctx.tenantId} and d.status = 'held') as held_sales,
@@ -4118,23 +4675,23 @@ async function dashboard(sql, ctx, q) {
       (select count(*) from wh.unmatched_sale_lines u join wh.docs d on d.id = u.doc_id
          where u.tenant_id = ${ctx.tenantId} and d.status = 'posted' and u.created_at > now() - interval '7 days') as unmatched_7d`;
   const days = await sql`
-    with d as (select generate_series((now() at time zone ${TZ3})::date - 13, (now() at time zone ${TZ3})::date, interval '1 day')::date as day)
+    with d as (select generate_series((now() at time zone ${TZ4})::date - 13, (now() at time zone ${TZ4})::date, interval '1 day')::date as day)
     select d.day,
       coalesce((select sum(m.cost) from wh.moves m join wh.docs x on x.id = m.doc_id
         where m.tenant_id = ${ctx.tenantId} and x.type = 'receipt' and m.reverses is null and x.status = 'posted'
-          and (m.moved_at at time zone ${TZ3})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as received,
+          and (m.moved_at at time zone ${TZ4})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as received,
       coalesce((select -sum(m.cost) from wh.moves m join wh.docs x on x.id = m.doc_id
         where m.tenant_id = ${ctx.tenantId} and x.type in ('sale','sale_return') and x.status = 'posted'
-          and (m.moved_at at time zone ${TZ3})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as sold_cost,
+          and (m.moved_at at time zone ${TZ4})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as sold_cost,
       coalesce((select -sum(m.cost) from wh.moves m join wh.docs x on x.id = m.doc_id
         where m.tenant_id = ${ctx.tenantId} and x.type = 'write_off' and x.status = 'posted'
-          and (m.moved_at at time zone ${TZ3})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as written_off,
+          and (m.moved_at at time zone ${TZ4})::date = d.day and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)), 0) as written_off,
       coalesce((select sum(case when x.type = 'sale' then l.amount else -l.amount end) from wh.doc_lines l join wh.docs x on x.id = l.doc_id
         where x.tenant_id = ${ctx.tenantId} and x.type in ('sale','sale_return') and x.status = 'posted'
-          and (x.doc_date at time zone ${TZ3})::date = d.day
+          and (x.doc_date at time zone ${TZ4})::date = d.day
           and (${wid}::uuid is null or coalesce(x.warehouse_from, x.warehouse_to) = ${wid}::uuid)), 0) as revenue,
       (select count(*) from wh.docs x where x.tenant_id = ${ctx.tenantId} and x.type = 'sale' and x.status = 'posted'
-          and (x.doc_date at time zone ${TZ3})::date = d.day and (${wid}::uuid is null or x.warehouse_from = ${wid}::uuid)) as checks
+          and (x.doc_date at time zone ${TZ4})::date = d.day and (${wid}::uuid is null or x.warehouse_from = ${wid}::uuid)) as checks
     from d order by d.day`;
   const top = await sql`
     select i.id, i.code, i.name, i.base_uom, sum(case when x.type = 'sale' then l.qty else -l.qty end) as qty,
@@ -4161,7 +4718,8 @@ async function dashboard(sql, ctx, q) {
       stock_retail: n(t.stock_retail),
       ...seeCost ? { stock_cost: n(t.stock_cost) } : {},
       ...seeMoney ? { supplier_debt: n(debt.d) } : {},
-      ...await dashboardCounts(sql, ctx, wid)
+      ...await dashboardCounts(sql, ctx, wid),
+      ...await dashboardCounts2(sql, ctx)
     },
     days: days.map((d) => ({
       day: dateOnly(d.day),
@@ -4184,7 +4742,7 @@ async function createOrder(sql, ctx, b) {
     const w = await getWarehouse(tx, ctx.tenantId, b.warehouse_id);
     if (!w || w.kind === "transit")
       throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434");
-    if (!isUuid7(b.partner_id))
+    if (!isUuid8(b.partner_id))
       throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A");
     const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
     if (!p)
@@ -4233,7 +4791,7 @@ async function listOrders(sql, ctx, q) {
   if (status && !["open", "closed", "cancelled"].includes(status))
     throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
   const pid = q.get("partner_id");
-  if (pid && !isUuid7(pid))
+  if (pid && !isUuid8(pid))
     throw new HttpError(400, "bad_ref", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const rows = await sql`
     select o.id, o.number, o.status, o.expected_at, o.created_at, o.note, p.name as partner, o.partner_id, w.name as warehouse, o.warehouse_id,
@@ -4259,7 +4817,7 @@ async function listOrders(sql, ctx, q) {
 }
 async function getOrder(sql, ctx, id) {
   requireRole(ctx, "storekeeper");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [o] = await sql`select o.*, p.name as partner, w.name as warehouse, u.name as created_by_name
     from wh.purchase_orders o join core.partners p on p.id = o.partner_id join wh.warehouses w on w.id = o.warehouse_id
@@ -4298,7 +4856,7 @@ async function getOrder(sql, ctx, id) {
 }
 async function receiveOrder(sql, ctx, id, b) {
   requireRole(ctx, "storekeeper");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [o] = await tx`select * from wh.purchase_orders where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
@@ -4349,7 +4907,7 @@ async function receiveOrder(sql, ctx, id, b) {
 }
 async function setOrderStatus(sql, ctx, id, to) {
   requireRole(ctx, "manager");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [o] = await tx`select status from wh.purchase_orders where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
@@ -4412,7 +4970,7 @@ async function partnerBalances(sql, ctx) {
 }
 async function partnerLedger(sql, ctx, id) {
   requireRole(ctx, "manager");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u041A\u043E\u043D\u0442\u0440\u0430\u0433\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [p] = await sql`select x.* from (${partnerTotals(sql, ctx.tenantId)}) x where x.id = ${id}`;
   if (!p)
@@ -4455,7 +5013,7 @@ async function createPayment(sql, ctx, b) {
   if (Number.isNaN(paidAt.getTime()))
     throw new HttpError(400, "bad_date", "\u041D\u0435\u0432\u0435\u0440\u043D\u0430\u044F \u0434\u0430\u0442\u0430 \u043E\u043F\u043B\u0430\u0442\u044B");
   return inTx(sql, async (tx) => {
-    if (!isUuid7(b.partner_id))
+    if (!isUuid8(b.partner_id))
       throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043A\u043E\u043D\u0442\u0440\u0430\u0433\u0435\u043D\u0442");
     const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
     if (!p)
@@ -4466,7 +5024,7 @@ async function createPayment(sql, ctx, b) {
       if (cs.length !== 1)
         throw new HttpError(400, "no_company", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u044E\u0440\u043B\u0438\u0446\u043E, \u0441 \u043A\u043E\u0442\u043E\u0440\u043E\u0433\u043E \u043F\u043B\u0430\u0442\u0438\u0442\u0435");
       companyId = cs[0].id;
-    } else if (!isUuid7(companyId) || !(await tx`select 1 from core.companies where tenant_id = ${ctx.tenantId} and id = ${companyId}`).length)
+    } else if (!isUuid8(companyId) || !(await tx`select 1 from core.companies where tenant_id = ${ctx.tenantId} and id = ${companyId}`).length)
       throw new HttpError(400, "no_company", "\u042E\u0440\u043B\u0438\u0446\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E");
     const [y] = await tx`insert into core.payments (tenant_id, company_id, partner_id, direction, amount, paid_at, method, note, created_by)
       values (${ctx.tenantId}, ${companyId}, ${p.id}, ${direction}, ${b.amount}, ${paidAt}, ${method},
@@ -4478,7 +5036,7 @@ async function createPayment(sql, ctx, b) {
 }
 async function cancelPayment(sql, ctx, id) {
   requireRole(ctx, "manager");
-  if (!isUuid7(id))
+  if (!isUuid8(id))
     throw new HttpError(404, "not_found", "\u041E\u043F\u043B\u0430\u0442\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
   return inTx(sql, async (tx) => {
     const [y] = await tx`update core.payments set cancelled_at = now() where tenant_id = ${ctx.tenantId} and id = ${id} and cancelled_at is null returning id`;
@@ -4497,7 +5055,7 @@ async function cancelPayment(sql, ctx, id) {
 init_auth();
 init_qty();
 init_docs();
-var isUuid8 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var isUuid9 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var DOC_TYPES2 = [
   "receipt",
   "write_off",
@@ -4595,7 +5153,7 @@ var OBJECTS = ["doc", "item", "count", "user", "company", "purchase_order", "pay
 async function actions(sql, ctx, q) {
   requireRole(ctx, "manager");
   const uid = q.get("user_id"), ot = q.get("object_type");
-  if (uid && !isUuid8(uid))
+  if (uid && !isUuid9(uid))
     throw new HttpError(400, "bad_ref", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   if (ot && !OBJECTS.includes(ot))
     throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u043E\u0431\u044A\u0435\u043A\u0442\u0430");
@@ -4642,6 +5200,8 @@ async function actions(sql, ctx, q) {
 
 // src/http.ts
 init_units();
+init_repairs();
+init_issues();
 
 // src/ui/app.html
 var app_default = `<!doctype html>
@@ -4913,6 +5473,7 @@ const ICONS = {
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   units: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z",
+  issues: "M16 3h5v5M21 3l-7 7M8 21H3v-5M3 21l7-7M14 21h7v-7M3 3h7v7",
   repairs: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
@@ -4928,12 +5489,12 @@ function icon(name) {
 }
 const PAGES = [
   ["home", "\u0413\u043B\u0430\u0432\u043D\u0430\u044F", "cashier", "\u0420\u0430\u0431\u043E\u0442\u0430"], ["stock", "\u041E\u0441\u0442\u0430\u0442\u043A\u0438", "cashier"], ["items", "\u0422\u043E\u0432\u0430\u0440\u044B", "cashier"],
-  ["units", "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u0438 \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442", "cashier"], ["repairs", "\u0420\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E", "cashier"], ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["orders", "\u0417\u0430\u043A\u0430\u0437\u044B \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430\u043C", "storekeeper"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
+  ["units", "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u0438 \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442", "cashier"], ["issues", "\u0412\u044B\u0434\u0430\u0447\u0430 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442", "cashier"], ["repairs", "\u0420\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E", "cashier"], ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["orders", "\u0417\u0430\u043A\u0430\u0437\u044B \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430\u043C", "storekeeper"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
   ["journal", "\u0416\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", "cashier"],
   ["partners", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0438 \u0438 \u0434\u043E\u043B\u0433\u0438", "manager", "\u0414\u0435\u043D\u044C\u0433\u0438"], ["reports", "\u041E\u0442\u0447\u0451\u0442\u044B", "cashier", "\u0410\u043D\u0430\u043B\u0438\u0437"],
   ["catalog", "\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438", "storekeeper", "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438"], ["import", "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel", "manager"], ["users", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438", "owner"],
 ];
-const PARENT = { repair: "repairs", newrepair: "repairs", unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
+const PARENT = { issue: "issues", newissue: "issues", repair: "repairs", newrepair: "repairs", unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
 function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 window.addEventListener("hashchange", route);
@@ -4974,7 +5535,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    journal: journalView, units: unitsView, unit: unitView, repairs: repairsView, repair: repairView, newrepair: newRepairView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, units: unitsView, unit: unitView, repairs: repairsView, repair: repairView, newrepair: newRepairView, issues: issuesView, issue: issueView, newissue: newIssueView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -5022,6 +5583,8 @@ async function homeView() {
       t.unmatched_7d && ["\u0421\u0442\u0440\u043E\u043A\u0438 \u0447\u0435\u043A\u043E\u0432 \u0431\u0435\u0437 \u0442\u043E\u0432\u0430\u0440\u0430 (7 \u0434\u043D\u0435\u0439)", t.unmatched_7d, "bad", "#docs"], t.open_counts && ["\u0418\u0434\u0451\u0442 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", t.open_counts, "", "#counts"],
       t.late_repairs && ["\u0420\u0435\u043C\u043E\u043D\u0442 \u0434\u043E\u043B\u044C\u0448\u0435 \u0441\u0440\u043E\u043A\u0430", t.late_repairs, "bad", "#repairs"], t.maint_overdue && ["\u041F\u043E\u0440\u0430 \u043D\u0430 \u0422\u041E (\u0441\u0440\u043E\u043A \u043F\u0440\u043E\u0448\u0451\u043B)", t.maint_overdue, "warn", "#repairs/due"],
       t.open_repairs && ["\u041E\u0442\u043A\u0440\u044B\u0442\u044B\u0435 \u0437\u0430\u044F\u0432\u043A\u0438 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E", t.open_repairs, "", "#repairs"],
+      t.issued_overdue && [can("storekeeper") ? "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u043D\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430 \u0432 \u0441\u0440\u043E\u043A" : "\u0412\u0430\u0448\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0430: \u0441\u0440\u043E\u043A \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430 \u043F\u0440\u043E\u0448\u0451\u043B", t.issued_overdue, "bad", "#issues"],
+      t.issued_to_ack && ["\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0442\u0435 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0438", t.issued_to_ack, "warn", "#issues"],
     ].filter(Boolean);
     const series = boss ? [{ key: "revenue", label: "\u0412\u044B\u0440\u0443\u0447\u043A\u0430", color: "#1f6feb", money: true }, { key: "sold_cost", label: "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C \u043F\u0440\u043E\u0434\u0430\u0436", color: "#9db9e6", money: true }, { key: "written_off", label: "\u0421\u043F\u0438\u0441\u0430\u043D\u043E", color: "#e5484d", money: true }]
       : money_ ? [{ key: "received", label: "\u041F\u0440\u0438\u043D\u044F\u0442\u043E", color: "#30a46c", money: true }, { key: "sold_cost", label: "\u041F\u0440\u043E\u0434\u0430\u043D\u043E \u043F\u043E \u0441\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u0438", color: "#1f6feb", money: true }, { key: "written_off", label: "\u0421\u043F\u0438\u0441\u0430\u043D\u043E", color: "#e5484d", money: true }]
@@ -5201,11 +5764,11 @@ async function unitsView(itemCode) {
     const rows = await get("/api/wh/v1/units?" + q);
     const all = cond.value === "active" ? rows : await get("/api/wh/v1/units?condition=active" + (wh.value ? "&warehouse_id=" + wh.value : "") + (qIn.value.trim() ? "&q=" + encodeURIComponent(qIn.value.trim()) : ""));
     const cnt = (c) => all.filter((u) => u.condition === c).length;
-    tiles.replaceChildren(tile("\u0412\u0441\u0435\u0433\u043E \u0432 \u0440\u0430\u0431\u043E\u0442\u0435", all.length), tile("\u041C\u043E\u0436\u043D\u043E \u0432\u044B\u0434\u0430\u0442\u044C", cnt("new") + cnt("used"), { tone: "ok" }), tile("\u0422\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
+    tiles.replaceChildren(tile("\u0412\u0441\u0435\u0433\u043E \u0432 \u0440\u0430\u0431\u043E\u0442\u0435", all.length), tile("\u041C\u043E\u0436\u043D\u043E \u0432\u044B\u0434\u0430\u0442\u044C", all.filter((u) => ["new", "used"].includes(u.condition) && !u.holder).length, { tone: "ok" }), tile("\u0412\u044B\u0434\u0430\u043D\u043E", all.filter((u) => u.holder).length, { href: "#issues" }), tile("\u0422\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
       tile("\u0412 \u0440\u0435\u043C\u043E\u043D\u0442\u0435", cnt("in_repair"), { tone: cnt("in_repair") ? "warn" : "" }), tile("\u041D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435", cnt("broken"), { tone: cnt("broken") ? "bad" : "" }));
     out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u041D\u043E\u043C\u0435\u0440"), h("th", {}, "\u0427\u0442\u043E"), h("th", {}, "\u0413\u0434\u0435"), h("th", {}, "\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
       rows.map((u) => h("tr", { class: "click", onclick: () => go("#unit/" + encodeURIComponent(u.inv_no)) }, h("td", {}, h("b", {}, u.inv_no), u.serial_no ? h("div", { class: "muted small" }, "s/n " + u.serial_no) : null),
-        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "\u0432 \u043F\u0443\u0442\u0438") : (u.warehouse || "\u2014")), h("td", {}, ctag(u.condition)),
+        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "\u0432 \u043F\u0443\u0442\u0438") : (u.warehouse || "\u2014"), u.holder ? h("div", { class: "small" }, "\u0443: " + u.holder) : null), h("td", {}, ctag(u.condition)),
         ME.can_see_cost ? h("td", { class: "n" }, u.cost != null ? money(u.cost) : "") : null))))
       : h("div", { class: "empty" }, "\u0415\u0434\u0438\u043D\u0438\u0446 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E. \u041E\u043D\u0438 \u043F\u043E\u044F\u0432\u043B\u044F\u044E\u0442\u0441\u044F \u043F\u0440\u0438 \u043F\u0440\u0438\u0451\u043C\u043A\u0435 \u0442\u043E\u0432\u0430\u0440\u0430 \u0441 \u0443\u0447\u0451\u0442\u043E\u043C \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C."));
   }
@@ -5216,7 +5779,7 @@ async function unitsView(itemCode) {
     h("div", { class: "card" }, h("div", { class: "row" }, field("\u041F\u043E\u0438\u0441\u043A", qIn), field("\u0421\u043A\u043B\u0430\u0434", wh), field("\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", cond))), h("div", { class: "card" }, out)];
 }
 const EV = { created: "\u041F\u043E\u0441\u0442\u0443\u043F\u0438\u043B\u0430", moved: "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0430", condition: "\u0421\u043C\u0435\u043D\u0430 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F", written_off: "\u0421\u043F\u0438\u0441\u0430\u043D\u0430", returned: "\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443", cancelled: "\u041E\u0442\u043C\u0435\u043D\u0430 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430", edited: "\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u044B \u0434\u0430\u043D\u043D\u044B\u0435",
-  repair: "\u0420\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E", meter: "\u0421\u0447\u0451\u0442\u0447\u0438\u043A" };
+  repair: "\u0420\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E", meter: "\u0421\u0447\u0451\u0442\u0447\u0438\u043A", issued: "\u0412\u044B\u0434\u0430\u043D\u0430", back: "\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434", lost: "\u0423\u0442\u0435\u0440\u044F\u043D\u0430" };
 async function unitView(ref) {
   const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref));
   const active = ACTIVE_COND.includes(u.condition);
@@ -5231,6 +5794,11 @@ async function unitView(ref) {
       ...Object.entries(u.attrs || {}).map(([k, v]) => [k, String(v)]), u.note && ["\u0417\u0430\u043C\u0435\u0442\u043A\u0430", u.note]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
   const blocks = [];
   if (u.open_repair) blocks.push(h("div", { class: "msg warn" }, "\u041E\u0442\u043A\u0440\u044B\u0442\u0430 \u0437\u0430\u044F\u0432\u043A\u0430 ", h("a", { href: "#repair/" + u.open_repair.id }, "\u2116" + u.open_repair.number)));
+  if (u.holder) blocks.push(h("div", { class: "msg " + (u.holder.overdue ? "bad" : "ok") }, "\u0412\u044B\u0434\u0430\u043D\u0430: ", [u.holder.user, u.holder.site && "\u043E\u0431\u044A\u0435\u043A\u0442 " + u.holder.site].filter(Boolean).join(", "),
+    " \xB7 \u0441 " + date(u.holder.issued_at), u.holder.due_back ? " \xB7 \u0432\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E " + date(u.holder.due_back) : "", u.holder.ack_at ? " \xB7 \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E" : "", " \xB7 ",
+    h("a", { href: "#issue/" + u.holder.issue_id }, "\u0432\u044B\u0434\u0430\u0447\u0430 \u2116" + u.holder.number)));
+  else if (["new", "used"].includes(u.condition) && !u.open_repair && !u.in_transit && can("storekeeper"))
+    blocks.push(h("div", { class: "actions" }, h("button", { class: "b p", onclick: () => go("#newissue/" + encodeURIComponent(u.inv_no)) }, "\u0412\u044B\u0434\u0430\u0442\u044C \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0443 \u0438\u043B\u0438 \u043D\u0430 \u043E\u0431\u044A\u0435\u043A\u0442")));
   if (active && can("storekeeper")) {
     blocks.push(h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("b", {}, "\u0420\u0435\u043C\u043E\u043D\u0442 \u0438 \u0422\u041E"), h("span", { style: "flex:1" }),
       u.open_repair ? null : h("button", { class: "b p", onclick: () => go("#newrepair/" + encodeURIComponent(u.inv_no)) }, "\u0417\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442")),
@@ -5460,6 +6028,157 @@ async function repairView(id) {
         await post("/api/wh/v1/repairs/" + r.id + "/cancel", { reason: why.value.trim() }); toast("\u0417\u0430\u044F\u0432\u043A\u0430 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u0430"); route(); }) }, "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C"))));
   }
   return [ph(rkind(r) + " \u2116" + r.number, h("button", { class: "b", onclick: () => go("#repairs") }, "\u0412\u0441\u0435 \u0437\u0430\u044F\u0432\u043A\u0438")), h("div", { class: "split" }, h("div", {}, info), h("div", {}, blocks, parts))];
+}
+
+// ---------- \u0432\u044B\u0434\u0430\u0447\u0430 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442 ----------
+const holderName = (x) => [x.user, x.site && "\u043E\u0431\u044A\u0435\u043A\u0442 " + x.site].filter(Boolean).join(", ");
+const CLOSE = { returned: "\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430", transferred: "\u041F\u0435\u0440\u0435\u0434\u0430\u043D\u0430 \u0434\u0430\u043B\u044C\u0448\u0435", lost: "\u0423\u0442\u0435\u0440\u044F\u043D\u0430" };
+async function issuesView(tab) {
+  const [t0, arg] = (tab || "").split("/");
+  const boss = can("storekeeper");
+  tab = boss && ["holders", "list", "sites"].includes(t0) ? t0 : "hand";
+  const bar = boss ? h("div", { class: "seg", style: "margin-bottom:12px" }, [["hand", "\u041D\u0430 \u0440\u0443\u043A\u0430\u0445", "#issues"], ["holders", "\u041A\u0442\u043E \u0447\u0442\u043E \u0434\u0435\u0440\u0436\u0438\u0442", "#issues/holders"],
+    ["list", "\u0412\u0441\u0435 \u0432\u044B\u0434\u0430\u0447\u0438", "#issues/list"], ["sites", "\u041E\u0431\u044A\u0435\u043A\u0442\u044B", "#issues/sites"]].map(([k, t, href]) => h("button", { class: tab === k ? "on" : "", onclick: () => go(href) }, t))) : null;
+  const head = ph(boss ? "\u0412\u044B\u0434\u0430\u0447\u0430 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442" : "\u041C\u043E\u044F \u0442\u0435\u0445\u043D\u0438\u043A\u0430", boss ? h("button", { class: "b p", onclick: () => go("#newissue") }, "\u0412\u044B\u0434\u0430\u0442\u044C") : null);
+  if (tab === "holders") {
+    const rows = await get("/api/wh/v1/issues/holders");
+    return [head, bar, h("div", { class: "card" }, rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A"), h("th", {}, "\u041E\u0431\u044A\u0435\u043A\u0442"), h("th", { class: "n" }, "\u0415\u0434\u0438\u043D\u0438\u0446"),
+      h("th", { class: "n" }, "\u041F\u0440\u043E\u0441\u0440\u043E\u0447\u0435\u043D\u043E"), h("th", { class: "n" }, "\u041D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u043B"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null, h("th", {}, "\u0421")),
+      rows.map((r) => h("tr", { class: "click", onclick: () => go(r.user_id ? "#issues/user/" + r.user_id : "#issues/site/" + r.site_id) }, h("td", {}, r.user || "\u2014"), h("td", {}, r.site || "\u2014"),
+        h("td", { class: "n" }, r.units), h("td", { class: "n" }, r.overdue ? h("span", { class: "tag bad" }, r.overdue) : "0"), h("td", { class: "n" }, r.not_ack ? h("span", { class: "tag warn" }, r.not_ack) : "0"),
+        ME.can_see_cost ? h("td", { class: "n" }, money(r.cost)) : null, h("td", { class: "small" }, date(r.since))))))
+      : h("div", { class: "empty" }, "\u0412\u0441\u044F \u0442\u0435\u0445\u043D\u0438\u043A\u0430 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435"))];
+  }
+  if (tab === "list") {
+    const status = h("select", {}, h("option", { value: "open" }, "\u041E\u0442\u043A\u0440\u044B\u0442\u044B\u0435"), h("option", { value: "closed" }, "\u0417\u0430\u043A\u0440\u044B\u0442\u044B\u0435"), h("option", { value: "all" }, "\u0412\u0441\u0435"));
+    const out = h("div", {});
+    async function draw() {
+      const rows = await get("/api/wh/v1/issues?status=" + status.value);
+      out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u2116"), h("th", {}, "\u041A\u043E\u043C\u0443"), h("th", {}, "\u041A\u043E\u0433\u0434\u0430"), h("th", {}, "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E"), h("th", { class: "n" }, "\u041D\u0430 \u0440\u0443\u043A\u0430\u0445"), h("th", {}, "")),
+        rows.map((r) => h("tr", { class: "click", onclick: () => go("#issue/" + r.id) }, h("td", {}, h("b", {}, "\u2116" + r.number)), h("td", {}, holderName(r)), h("td", { class: "small" }, dt(r.issued_at)),
+          h("td", {}, r.due_back ? h("span", { class: r.overdue ? "tag bad" : "" }, date(r.due_back)) : "\u2014"), h("td", { class: "n" }, r.on_hand + " \u0438\u0437 " + r.units),
+          h("td", {}, r.status === "closed" ? h("span", { class: "tag ok" }, "\u0437\u0430\u043A\u0440\u044B\u0442\u0430") : r.ack_at ? h("span", { class: "tag" }, "\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E") : h("span", { class: "tag warn" }, "\u0436\u0434\u0451\u0442 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0438\u044F"))))))
+        : h("div", { class: "empty" }, "\u0412\u044B\u0434\u0430\u0447 \u043D\u0435\u0442"));
+    }
+    status.addEventListener("change", () => guard(null, draw)); await draw();
+    return [head, bar, h("div", { class: "card" }, h("div", { class: "row" }, field("\u0421\u0442\u0430\u0442\u0443\u0441", status)), out)];
+  }
+  if (tab === "sites") {
+    const rows = await get("/api/wh/v1/sites?all=1");
+    const name = h("input", { placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u0416\u041A Seabreeze, \u043A\u043E\u0440\u043F\u0443\u0441 3" }), addr = h("input", { placeholder: "\u0410\u0434\u0440\u0435\u0441" });
+    return [head, bar, h("div", { class: "card" }, h("b", {}, "\u041D\u043E\u0432\u044B\u0439 \u043E\u0431\u044A\u0435\u043A\u0442"), h("div", { class: "row" }, field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u043E\u0431\u044A\u0435\u043A\u0442\u0430", name), field("\u0410\u0434\u0440\u0435\u0441", addr)),
+      h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { await post("/api/wh/v1/sites", { name: name.value.trim(), address: addr.value.trim() || null }); cache.sites = null; toast("\u041E\u0431\u044A\u0435\u043A\u0442 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D"); route(); }) }, "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u043E\u0431\u044A\u0435\u043A\u0442"))),
+      h("div", { class: "card" }, rows.length ? h("table", {}, h("tr", {}, h("th", {}, "\u041E\u0431\u044A\u0435\u043A\u0442"), h("th", {}, "\u0410\u0434\u0440\u0435\u0441"), h("th", { class: "n" }, "\u0422\u0435\u0445\u043D\u0438\u043A\u0438 \u0442\u0430\u043C"), h("th", {}, "")),
+        rows.map((x) => h("tr", {}, h("td", {}, x.on_site ? h("a", { href: "#issues/site/" + x.id }, x.name) : x.name, x.active ? null : h("span", { class: "tag" }, " \u0437\u0430\u043A\u0440\u044B\u0442")), h("td", { class: "small" }, x.address || ""),
+          h("td", { class: "n" }, x.on_site), h("td", {}, h("button", { class: "b s", onclick: (e) => guard(e.target, async () => { await api("PATCH", "/api/wh/v1/sites/" + x.id, { active: !x.active }); cache.sites = null; route(); }) }, x.active ? "\u0417\u0430\u043A\u0440\u044B\u0442\u044C" : "\u041E\u0442\u043A\u0440\u044B\u0442\u044C \u0441\u043D\u043E\u0432\u0430")))))
+        : h("div", { class: "empty" }, "\u041E\u0431\u044A\u0435\u043A\u0442\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442"))];
+  }
+  // \u043D\u0430 \u0440\u0443\u043A\u0430\u0445; \u0434\u043B\u044F \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430 \u2014 \u0442\u043E\u043B\u044C\u043A\u043E \u0441\u0432\u043E\u0451
+  const q = new URLSearchParams();
+  if (t0 === "user" && arg) q.set("user_id", arg); if (t0 === "site" && arg) q.set("site_id", arg);
+  const overdue = h("input", { type: "checkbox" }), out = h("div", {});
+  async function draw() {
+    const qq = new URLSearchParams(q); if (overdue.checked) qq.set("overdue", "1");
+    const rows = await get("/api/wh/v1/issues/on-hand?" + qq);
+    out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0422\u0435\u0445\u043D\u0438\u043A\u0430"), boss ? h("th", {}, "\u0423 \u043A\u043E\u0433\u043E") : null, h("th", {}, "\u0412\u044B\u0434\u0430\u043D\u0430"), h("th", {}, "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E"), h("th", {}, "")),
+      rows.map((r) => h("tr", { class: "click", onclick: () => go("#issue/" + r.issue_id) }, h("td", {}, h("b", {}, r.inv_no), " ", r.name, r.serial_no ? h("div", { class: "muted small" }, "s/n " + r.serial_no) : null),
+        boss ? h("td", {}, holderName(r)) : null, h("td", { class: "small" }, date(r.issued_at) + " \xB7 \u2116" + r.number), h("td", {}, r.due_back ? h("span", { class: r.overdue ? "tag bad" : "" }, date(r.due_back)) : "\u2014"),
+        h("td", {}, r.ack_at ? null : h("span", { class: "tag warn" }, "\u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E"))))))
+      : h("div", { class: "empty" }, boss ? "\u0421\u0435\u0439\u0447\u0430\u0441 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0432\u044B\u0434\u0430\u043D\u043E" : "\u0423 \u0432\u0430\u0441 \u0441\u0435\u0439\u0447\u0430\u0441 \u043D\u0435\u0442 \u0432\u044B\u0434\u0430\u043D\u043D\u043E\u0439 \u0442\u0435\u0445\u043D\u0438\u043A\u0438"));
+  }
+  overdue.addEventListener("change", () => guard(null, draw)); await draw();
+  const who = t0 === "user" && arg ? h("div", { class: "msg warn" }, "\u041F\u043E\u043A\u0430\u0437\u0430\u043D\u043E \u0442\u043E\u043B\u044C\u043A\u043E \u0442\u043E, \u0447\u0442\u043E \u0447\u0438\u0441\u043B\u0438\u0442\u0441\u044F \u0437\u0430 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u043E\u043C. \u041F\u0435\u0440\u0435\u0434 \u0443\u0432\u043E\u043B\u044C\u043D\u0435\u043D\u0438\u0435\u043C \u0432\u0441\u0451 \u0438\u0437 \u044D\u0442\u043E\u0433\u043E \u0441\u043F\u0438\u0441\u043A\u0430 \u043D\u0443\u0436\u043D\u043E \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u043D\u0430 \u0441\u043A\u043B\u0430\u0434.") : null;
+  return [head, bar, who, h("div", { class: "card" }, h("label", { class: "row", style: "align-items:center;gap:6px" }, overdue, "\u0422\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u043E\u0441\u0440\u043E\u0447\u0435\u043D\u043D\u044B\u0435"), out)];
+}
+async function newIssueView(ref) {
+  const [staff, sites] = await Promise.all([load("staff", "/api/core/v1/staff"), load("sites", "/api/wh/v1/sites")]);
+  const user = h("select", {}, h("option", { value: "" }, "\u0411\u0435\u0437 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430"), staff.map((x) => h("option", { value: x.id }, x.name)));
+  const site = h("select", {}, h("option", { value: "" }, "\u0411\u0435\u0437 \u043E\u0431\u044A\u0435\u043A\u0442\u0430"), sites.map((x) => h("option", { value: x.id }, x.name)));
+  const due = h("input", { type: "date" }), note = h("input", { placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u0434\u0435\u043C\u043E\u043D\u0442\u0430\u0436 \u043D\u0430 3 \u044D\u0442\u0430\u0436\u0435" });
+  const chosen = [];
+  const box = h("div", {});
+  const draw = () => box.replaceChildren(chosen.length ? h("table", {}, chosen.map((u, i) => h("tr", {}, h("td", {}, h("b", {}, u.inv_no)), h("td", {}, u.name, u.serial_no ? h("span", { class: "muted small" }, " s/n " + u.serial_no) : null),
+    h("td", { class: "small" }, u.warehouse || ""), h("td", {}, h("button", { class: "b s", onclick: () => { chosen.splice(i, 1); draw(); } }, "\u0423\u0431\u0440\u0430\u0442\u044C"))))) : h("div", { class: "muted small" }, "\u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u043F\u043E \u043D\u043E\u043C\u0435\u0440\u0443 \u0438\u043B\u0438 \u0438\u0437 \u043F\u043E\u0438\u0441\u043A\u0430"));
+  const add = (u) => { if (chosen.some((x) => x.id === u.id)) return toast(u.inv_no + " \u0443\u0436\u0435 \u0432 \u0441\u043F\u0438\u0441\u043A\u0435");
+    if (!["new", "used"].includes(u.condition)) return toast(u.inv_no + ": \u0432 \u044D\u0442\u043E\u043C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0438 \u0432\u044B\u0434\u0430\u0432\u0430\u0442\u044C \u043D\u0435\u043B\u044C\u0437\u044F"); if (u.holder) return toast(u.inv_no + " \u0443\u0436\u0435 \u0432\u044B\u0434\u0430\u043D\u0430: " + u.holder);
+    chosen.push(u); draw(); };
+  const qIn = h("input", { type: "search", placeholder: "\u0418\u043D\u0432. \u043D\u043E\u043C\u0435\u0440, \u0441\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 \u0438\u043B\u0438 \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", enterkeyhint: "search" }), found = h("div", {});
+  let timer;
+  async function search() {
+    const term = qIn.value.trim(); if (!term) return found.replaceChildren();
+    const rows = (await get("/api/wh/v1/units?condition=active&q=" + encodeURIComponent(term))).filter((u) => ["new", "used"].includes(u.condition) && !u.holder && !u.in_transit);
+    found.replaceChildren(rows.length ? h("table", {}, rows.slice(0, 20).map((u) => h("tr", {}, h("td", {}, h("b", {}, u.inv_no)), h("td", {}, u.name), h("td", { class: "small" }, u.warehouse || ""),
+      h("td", {}, h("button", { class: "b s", onclick: () => { add(u); qIn.value = ""; found.replaceChildren(); qIn.focus(); } }, "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C"))))) : h("div", { class: "muted small" }, "\u0421\u0432\u043E\u0431\u043E\u0434\u043D\u043E\u0439 \u0442\u0435\u0445\u043D\u0438\u043A\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E"));
+    return rows;
+  }
+  qIn.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => guard(null, search), 250); });
+  qIn.addEventListener("keydown", (e) => { if (e.key !== "Enter") return; e.preventDefault(); guard(null, async () => {
+    const term = qIn.value.trim(); const rows = await search() || [];
+    const hit = rows.find((u) => u.inv_no === term || u.serial_no === term) || (rows.length === 1 ? rows[0] : null);
+    if (hit) { add(hit); qIn.value = ""; found.replaceChildren(); } }); });
+  if (ref) { const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref)); add({ ...u, holder: u.holder ? holderName(u.holder) : null }); }
+  draw();
+  const card = h("div", { class: "card" },
+    h("div", { class: "row" }, field("\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A", user), field("\u041E\u0431\u044A\u0435\u043A\u0442", site), field("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E", due), field("\u041A\u043E\u043C\u043C\u0435\u043D\u0442\u0430\u0440\u0438\u0439", note)),
+    h("b", { style: "display:block;margin-top:10px" }, "\u0427\u0442\u043E \u0432\u044B\u0434\u0430\u0451\u043C"), field("\u041D\u0430\u0439\u0442\u0438 \u0442\u0435\u0445\u043D\u0438\u043A\u0443", qIn), found, box,
+    h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+      if (!user.value && !site.value) throw new Error("\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430 \u0438\u043B\u0438 \u043E\u0431\u044A\u0435\u043A\u0442");
+      if (!chosen.length) throw new Error("\u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0443");
+      const x = await post("/api/wh/v1/issues", { units: chosen.map((u) => u.id), user_id: user.value || null, site_id: site.value || null, due_back: due.value || null, note: note.value.trim() || null });
+      toast("\u0412\u044B\u0434\u0430\u0447\u0430 \u2116" + x.number + " \u043E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0430"); go("#issue/" + x.id); }) }, "\u041E\u0444\u043E\u0440\u043C\u0438\u0442\u044C \u0432\u044B\u0434\u0430\u0447\u0443")));
+  return [ph("\u0412\u044B\u0434\u0430\u0442\u044C \u0442\u0435\u0445\u043D\u0438\u043A\u0443", h("button", { class: "b", onclick: () => go("#issues") }, "\u041D\u0430 \u0440\u0443\u043A\u0430\u0445")), card];
+}
+async function issueView(id) {
+  const x = await get("/api/wh/v1/issues/" + encodeURIComponent(id));
+  const openLines = x.lines.filter((l) => !l.closed_at);
+  const info = h("div", { class: "card" }, h("table", {}, [
+    ["\u041A\u043E\u043C\u0443", holderName(x)], ["\u0412\u044B\u0434\u0430\u043D\u0430", dt(x.issued_at) + (x.issued_by ? " \xB7 \u0432\u044B\u0434\u0430\u043B " + x.issued_by : "")],
+    ["\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E", x.due_back ? h("span", { class: x.overdue ? "tag bad" : "" }, date(x.due_back) + (x.overdue ? " \xB7 \u043F\u0440\u043E\u0441\u0440\u043E\u0447\u0435\u043D\u043E" : "")) : "\u2014"],
+    x.user && ["\u041F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435", x.ack_at ? h("span", { class: "tag ok" }, "\u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E " + dt(x.ack_at)) : h("span", { class: "tag warn" }, "\u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u0435\u0449\u0451 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u043B")],
+    x.from_issue_id && ["\u041F\u0435\u0440\u0435\u0434\u0430\u043D\u0430 \u0438\u0437", h("a", { href: "#issue/" + x.from_issue_id }, "\u0432\u044B\u0434\u0430\u0447\u0438 \u2116" + x.from_number)], x.note && ["\u041A\u043E\u043C\u043C\u0435\u043D\u0442\u0430\u0440\u0438\u0439", x.note],
+    ["\u0421\u0442\u0430\u0442\u0443\u0441", x.status === "closed" ? h("span", { class: "tag ok" }, "\u0432\u0441\u0451 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E") : openLines.length + " \u0438\u0437 " + x.lines.length + " \u043D\u0430 \u0440\u0443\u043A\u0430\u0445"],
+  ].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v)))),
+    x.can_ack ? h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { await post("/api/wh/v1/issues/" + x.id + "/ack"); toast("\u041F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E"); route(); }) }, "\u041F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u044E \u043F\u043E\u043B\u0443\u0447\u0435\u043D\u0438\u0435")) : null);
+  const manage = can("storekeeper") && openLines.length;
+  const rows = x.lines.map((l) => {
+    const r = { l, pick: h("input", { type: "checkbox", checked: true }), cond: h("select", {}, h("option", { value: "" }, "\u041A\u0430\u043A \u0431\u044B\u043B\u043E"), h("option", { value: "used" }, "\u0411/\u0443, \u0438\u0441\u043F\u0440\u0430\u0432\u043D\u0430"), h("option", { value: "new" }, "\u041A\u0430\u043A \u043D\u043E\u0432\u0430\u044F"),
+      h("option", { value: "needs_repair" }, "\u0422\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430"), h("option", { value: "broken" }, "\u041D\u0435\u0440\u0430\u0431\u043E\u0447\u0430\u044F")), note: h("input", { placeholder: "\u0427\u0442\u043E \u0437\u0430\u043C\u0435\u0442\u0438\u043B\u0438 \u043F\u0440\u0438 \u043E\u0441\u043C\u043E\u0442\u0440\u0435" }) };
+    return r;
+  });
+  const tbl = h("div", { class: "tw" }, h("table", {}, h("tr", {}, manage ? h("th", {}, "") : null, h("th", {}, "\u0422\u0435\u0445\u043D\u0438\u043A\u0430"), h("th", {}, "\u0421\u0435\u0439\u0447\u0430\u0441"), manage ? h("th", {}, "\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u043F\u0440\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0435") : null, manage ? h("th", {}, "\u041E\u0441\u043C\u043E\u0442\u0440") : null),
+    rows.map(({ l, pick, cond, note }) => h("tr", {}, manage ? h("td", {}, l.closed_at ? null : pick) : null,
+      h("td", {}, h("a", { href: "#unit/" + encodeURIComponent(l.inv_no) }, l.inv_no), " ", l.name, l.serial_no ? h("div", { class: "muted small" }, "s/n " + l.serial_no) : null),
+      h("td", {}, l.closed_at ? [h("span", { class: "tag " + (l.close_kind === "lost" ? "bad" : "ok") }, CLOSE[l.close_kind]), h("div", { class: "small" }, dt(l.closed_at) + (l.closed_by ? " \xB7 " + l.closed_by : "")),
+          l.return_condition ? h("div", { class: "small" }, ctag(l.return_condition)) : null, l.return_note ? h("div", { class: "small" }, l.return_note) : null,
+          l.repair_id ? h("a", { href: "#repair/" + l.repair_id, class: "small" }, "\u0437\u0430\u044F\u0432\u043A\u0430 \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442 \u2116" + l.repair_number) : null, l.next_issue_id ? h("a", { href: "#issue/" + l.next_issue_id, class: "small" }, "\u043D\u043E\u0432\u0430\u044F \u0432\u044B\u0434\u0430\u0447\u0430") : null]
+        : [h("span", { class: "tag warn" }, "\u043D\u0430 \u0440\u0443\u043A\u0430\u0445"), " ", ctag(l.condition)]),
+      manage ? h("td", {}, l.closed_at ? null : cond) : null, manage ? h("td", {}, l.closed_at ? null : note) : null))));
+  const blocks = [h("div", { class: "card" }, h("b", {}, "\u0422\u0435\u0445\u043D\u0438\u043A\u0430"), tbl)];
+  if (manage) {
+    const picked = () => { const p = rows.filter((r) => !r.l.closed_at && r.pick.checked); if (!p.length) throw new Error("\u041E\u0442\u043C\u0435\u0442\u044C\u0442\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0443"); return p; };
+    blocks[0].append(h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+      const lines = picked().map((r) => ({ unit: r.l.unit_id, condition: r.cond.value || undefined, note: r.note.value.trim() || undefined }));
+      const res = await post("/api/wh/v1/issues/" + x.id + "/return", { lines });
+      toast("\u041F\u0440\u0438\u043D\u044F\u0442\u043E: " + res.returned + (res.repairs.length ? ", \u043E\u0442\u043A\u0440\u044B\u0442\u043E \u0437\u0430\u044F\u0432\u043E\u043A \u043D\u0430 \u0440\u0435\u043C\u043E\u043D\u0442: " + res.repairs.length : "")); route(); }) }, "\u041F\u0440\u0438\u043D\u044F\u0442\u044C \u0432\u043E\u0437\u0432\u0440\u0430\u0442 \u043E\u0442\u043C\u0435\u0447\u0435\u043D\u043D\u043E\u0433\u043E")));
+    const [staff, sites] = await Promise.all([load("staff", "/api/core/v1/staff"), load("sites", "/api/wh/v1/sites")]);
+    const user = h("select", {}, h("option", { value: "" }, "\u0411\u0435\u0437 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430"), staff.map((s_) => h("option", { value: s_.id }, s_.name)));
+    const site = h("select", {}, h("option", { value: "" }, "\u0411\u0435\u0437 \u043E\u0431\u044A\u0435\u043A\u0442\u0430"), sites.map((s_) => h("option", { value: s_.id }, s_.name)));
+    const due = h("input", { type: "date", value: x.due_back || "" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "\u041F\u0435\u0440\u0435\u0434\u0430\u0442\u044C \u0434\u0440\u0443\u0433\u043E\u043C\u0443, \u043D\u0435 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0430\u044F \u043D\u0430 \u0441\u043A\u043B\u0430\u0434"), h("div", { class: "row" }, field("\u041D\u043E\u0432\u044B\u0439 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A", user), field("\u041D\u043E\u0432\u044B\u0439 \u043E\u0431\u044A\u0435\u043A\u0442", site), field("\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0434\u043E", due)),
+      h("div", { class: "actions" }, h("button", { class: "b", onclick: (e) => guard(e.target, async () => {
+        if (!user.value && !site.value) throw new Error("\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430 \u0438\u043B\u0438 \u043E\u0431\u044A\u0435\u043A\u0442");
+        const n = await post("/api/wh/v1/issues/" + x.id + "/transfer", { units: picked().map((r) => r.l.unit_id), user_id: user.value || null, site_id: site.value || null, due_back: due.value || null });
+        toast("\u041E\u0444\u043E\u0440\u043C\u043B\u0435\u043D\u0430 \u0432\u044B\u0434\u0430\u0447\u0430 \u2116" + n.number); go("#issue/" + n.id); }) }, "\u041F\u0435\u0440\u0435\u0434\u0430\u0442\u044C \u043E\u0442\u043C\u0435\u0447\u0435\u043D\u043D\u043E\u0435"))));
+    if (can("manager")) {
+      const why = h("input", { placeholder: "\u0427\u0442\u043E \u0441\u043B\u0443\u0447\u0438\u043B\u043E\u0441\u044C" });
+      blocks.push(h("div", { class: "card" }, h("div", { class: "row", style: "align-items:flex-end" }, field("\u0423\u0442\u0435\u0440\u044F\u043D\u043E", why),
+        h("button", { class: "b d", onclick: (e) => guard(e.target, async () => { if (!why.value.trim()) throw new Error("\u041E\u043F\u0438\u0448\u0438\u0442\u0435, \u0447\u0442\u043E \u0441\u043B\u0443\u0447\u0438\u043B\u043E\u0441\u044C");
+          if (!confirm("\u041E\u0442\u043C\u0435\u0442\u0438\u0442\u044C \u043E\u0442\u043C\u0435\u0447\u0435\u043D\u043D\u0443\u044E \u0442\u0435\u0445\u043D\u0438\u043A\u0443 \u0443\u0442\u0435\u0440\u044F\u043D\u043D\u043E\u0439? \u0415\u0451 \u043E\u0441\u0442\u0430\u043D\u0435\u0442\u0441\u044F \u0441\u043F\u0438\u0441\u0430\u0442\u044C.")) return;
+          await post("/api/wh/v1/issues/" + x.id + "/lost", { units: picked().map((r) => r.l.unit_id), note: why.value.trim() }); toast("\u041E\u0442\u043C\u0435\u0447\u0435\u043D\u043E. \u0421\u043F\u0438\u0441\u0430\u0442\u044C \u043C\u043E\u0436\u043D\u043E \u0438\u0437 \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0438 \u0435\u0434\u0438\u043D\u0438\u0446\u044B."); route(); }) }, "\u041E\u0442\u043C\u0435\u0442\u0438\u0442\u044C \u0443\u0442\u0435\u0440\u044F\u043D\u043D\u044B\u043C")),
+        h("div", { class: "muted small" }, "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043E\u0441\u0442\u0430\u043D\u0435\u0442\u0441\u044F \u043D\u0430 \u043E\u0441\u0442\u0430\u0442\u043A\u0435 \u0441\u043A\u043B\u0430\u0434\u0430, \u043F\u043E\u043A\u0430 \u0435\u0451 \u043D\u0435 \u0441\u043F\u0438\u0448\u0443\u0442 \u0438\u0437 \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0438.")));
+    }
+  }
+  return [ph("\u0412\u044B\u0434\u0430\u0447\u0430 \u2116" + x.number, h("button", { class: "b", onclick: () => go("#issues") }, can("storekeeper") ? "\u041D\u0430 \u0440\u0443\u043A\u0430\u0445" : "\u041C\u043E\u044F \u0442\u0435\u0445\u043D\u0438\u043A\u0430")), h("div", { class: "split" }, h("div", {}, info), h("div", {}, blocks))];
 }
 
 // ---------- \u0436\u0443\u0440\u043D\u0430\u043B ----------
@@ -6008,7 +6727,8 @@ async function importView() {
 
 // ---------- \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438 ----------
 async function usersView() {
-  const list = await get("/api/core/v1/users");
+  const [list, hold] = await Promise.all([get("/api/core/v1/users"), get("/api/wh/v1/issues/holders").catch(() => [])]);
+  const onHand = (id) => hold.filter((x) => x.user_id === id).reduce((a, x) => a + x.units, 0);
   const name = h("input", { required: true }), role = h("select", {}, ["cashier", "storekeeper", "manager", "device", "owner"].map((r) => h("option", { value: r }, ROLE[r])));
   const out = h("div", {});
   const create = form([field("\u0418\u043C\u044F", name), field("\u0420\u043E\u043B\u044C", role)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438 \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0442\u043E\u043A\u0435\u043D", async () => {
@@ -6018,7 +6738,8 @@ async function usersView() {
       h("button", { class: "b s", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(r.token); toast("\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E"); } catch { tok.select(); } } }, "\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C"))));
     name.value = ""; cache.users = null; listBox.replaceChildren(table(await get("/api/core/v1/users")));
   });
-  const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "\u0418\u043C\u044F"), h("th", {}, "\u0420\u043E\u043B\u044C")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (\u0432\u044B)") : null), h("td", {}, ROLE[u.role] || u.role))));
+  const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "\u0418\u043C\u044F"), h("th", {}, "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u043D\u0430 \u0440\u0443\u043A\u0430\u0445"), h("th", {}, "\u0420\u043E\u043B\u044C")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (\u0432\u044B)") : null),
+    h("td", {}, onHand(u.id) ? h("a", { href: "#issues/user/" + u.id }, onHand(u.id) + " \u0435\u0434.") : "\u2014"), h("td", {}, ROLE[u.role] || u.role))));
   const listBox = h("div", {}, table(list));
   return [ph("\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438"), h("p", { class: "muted small" }, "\u041A\u0430\u0441\u0441\u0438\u0440 \u0432\u0438\u0434\u0438\u0442 \u043E\u0441\u0442\u0430\u0442\u043A\u0438 \u0438 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u044F, \u043A\u043B\u0430\u0434\u043E\u0432\u0449\u0438\u043A \u0432\u0435\u0434\u0451\u0442 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B \u0438 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438, \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0449\u0438\u0439 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u0438 \u0432\u0438\u0434\u0438\u0442 \u043C\u0430\u0440\u0436\u0443. \u041F\u0440\u0430\u0432\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440."),
     create, out, h("div", { class: "card" }, listBox)];
@@ -6147,6 +6868,18 @@ r("GET", `${W}/maintenance/plans`, ({ sql, ctx, q }) => listPlans(sql, ctx, q));
 r("POST", `${W}/maintenance/plans`, ({ sql, ctx, body }) => createPlan(sql, ctx, body), 201);
 r("PATCH", `${W}/maintenance/plans/:id`, ({ sql, ctx, body, p }) => updatePlan(sql, ctx, p[0], body));
 r("GET", `${W}/maintenance/due`, ({ sql, ctx, q }) => maintenanceDue(sql, ctx, q));
+r("GET", `${W}/sites`, ({ sql, ctx, q }) => listSites(sql, ctx, q));
+r("POST", `${W}/sites`, ({ sql, ctx, body }) => createSite(sql, ctx, body), 201);
+r("PATCH", `${W}/sites/:id`, ({ sql, ctx, body, p }) => updateSite(sql, ctx, p[0], body));
+r("GET", `${W}/issues`, ({ sql, ctx, q }) => listIssues(sql, ctx, q));
+r("GET", `${W}/issues/on-hand`, ({ sql, ctx, q }) => onHand(sql, ctx, q));
+r("GET", `${W}/issues/holders`, ({ sql, ctx }) => holders(sql, ctx));
+r("POST", `${W}/issues`, ({ sql, ctx, body }) => createIssue(sql, ctx, body), 201);
+r("GET", `${W}/issues/:id`, ({ sql, ctx, p }) => getIssue(sql, ctx, p[0]));
+r("POST", `${W}/issues/:id/return`, ({ sql, ctx, body, p }) => returnUnits(sql, ctx, p[0], body));
+r("POST", `${W}/issues/:id/transfer`, ({ sql, ctx, body, p }) => transferIssue(sql, ctx, p[0], body), 201);
+r("POST", `${W}/issues/:id/lost`, ({ sql, ctx, body, p }) => markLost(sql, ctx, p[0], body));
+r("POST", `${W}/issues/:id/ack`, ({ sql, ctx, p }) => ackIssue(sql, ctx, p[0]));
 r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => actions(sql, ctx, q));
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
@@ -6383,6 +7116,13 @@ async function runSmoke(BASE, TOKEN, log = console.log) {
     (await ok("GET", `${W}/repairs/${rep.id}`)).status,
     due.some((d) => d.unit_id === u2.id && d.plan === "Smoke \u0422\u041E")
   ], ["needs_repair", "used", "done", true]);
+  const site = await ok("POST", `${W}/sites`, { name: `Smoke \u043E\u0431\u044A\u0435\u043A\u0442 ${s}` });
+  const iss = await ok("POST", `${W}/issues`, { units: [u2.id], site_id: site.id, due_back: "2000-01-01" });
+  const heldBy = (await ok("GET", `${W}/units/${u2.id}`)).holder?.site;
+  const overdueNow = (await ok("GET", `${W}/issues/on-hand?site_id=${site.id}&overdue=1`)).length;
+  const ret = await ok("POST", `${W}/issues/${iss.id}/return`, { lines: [{ unit: u2.id, condition: "used" }] });
+  await ok("PATCH", `${W}/sites/${site.id}`, { active: false });
+  check("\u0432\u044B\u0434\u0430\u0447\u0430 \u043D\u0430 \u043E\u0431\u044A\u0435\u043A\u0442 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442", [heldBy, overdueNow, ret.returned, (await ok("GET", `${W}/units/${u2.id}`)).holder, (await ok("GET", `${W}/issues/${iss.id}`)).status], [`Smoke \u043E\u0431\u044A\u0435\u043A\u0442 ${s}`, 1, 1, null, "closed"]);
   return fails;
 }
 

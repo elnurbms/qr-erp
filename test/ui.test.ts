@@ -383,6 +383,64 @@ test("ремонт и ТО: заявка из карточки, подрядчи
   expect(await p.waitText("Насос садовый")).toBe(true);
 });
 
+test("выдача и возврат: объект, выдача из карточки, подтверждение сотрудником, возврат с осмотром, список у сотрудника", async () => {
+  await w.api.ok("POST", "/api/core/v1/items", { code: "saw", name: "Бензопила Stihl", kind: "goods", base_uom: "pcs", track_units: true });
+  const d = await w.api.ok("POST", "/api/wh/v1/docs", { type: "receipt", warehouse_to: w.wh.id, partner_id: w.sup.id,
+    lines: [{ item: "saw", qty: 2, price: 40000, units: [{ serial_no: "SW-1" }, { serial_no: "SW-2" }] }] });
+  await w.api.ok("POST", `/api/wh/v1/docs/${d.id}/post`);
+  const [u1, u2] = await w.api.ok("GET", "/api/wh/v1/units?item=saw");
+  const worker = await w.api.ok("POST", "/api/core/v1/users", { name: "Садовник Ровшан", role: "cashier" });
+  const p = await open(w.t.token);
+  await p.go("#issues/sites");
+  await p.set(p.field("Название объекта"), "Парк Нариманова");
+  await p.click("Добавить объект");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Парк Нариманова")).toBe(true);
+  await p.go("#unit/" + u1.inv_no);
+  await p.click("Выдать сотруднику или на объект");
+  expect(await p.waitText("Что выдаём")).toBe(true);
+  expect(p.text()).toContain(u1.inv_no);
+  await p.set(p.field("Сотрудник"), worker.id);
+  const site = (await w.api.ok("GET", "/api/wh/v1/sites")).find((x: any) => x.name === "Парк Нариманова");
+  await p.set(p.field("Объект"), site.id);
+  await p.set(p.field("Вернуть до"), "2099-05-01");
+  const q = p.field("Найти технику");
+  q.value = "SW-2"; q.dispatchEvent(new p.win.KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await Bun.sleep(300); await p.idle();
+  expect(p.text()).toContain(u2.inv_no);
+  await p.click("Оформить выдачу");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("сотрудник ещё не подтвердил")).toBe(true);
+  expect(p.text()).toContain("Садовник Ровшан, объект Парк Нариманова");
+  // сотрудник со своего телефона видит свою технику и подтверждает
+  const pw = await open(worker.token);
+  await pw.go("#issues");
+  expect(await pw.waitText("Моя техника")).toBe(true);
+  expect(pw.text()).toContain("Бензопила Stihl");
+  expect(pw.text()).toContain("не подтверждено");
+  pw.doc.querySelector("tr.click").click(); await pw.idle();
+  await pw.click("Подтверждаю получение");
+  expect(pw.errors()).toEqual([]);
+  expect(await pw.waitText("подтверждено")).toBe(true);
+  // список несданного у сотрудника — со страницы «Сотрудники»
+  await p.go("#users");
+  expect(await p.waitText("2 ед.")).toBe(true);
+  await p.go("#issues/user/" + worker.id);
+  expect(await p.waitText("Перед увольнением")).toBe(true);
+  expect(p.text()).toContain(u1.inv_no);
+  // возврат: одна исправна, вторая сломана — открывается заявка на ремонт
+  const iss = (await w.api.ok("GET", "/api/wh/v1/issues?status=open")).find((x: any) => x.user === "Садовник Ровшан");
+  await p.go("#issue/" + iss.id);
+  const sel = [...p.doc.querySelectorAll("select")].filter((x: any) => [...x.options].some((o: any) => o.value === "needs_repair")) as any[];
+  const notes = [...p.doc.querySelectorAll("input[placeholder='Что заметили при осмотре']")] as any[];
+  await p.set(sel[1], "broken"); await p.set(notes[1], "Цепь порвана");
+  await p.click("Принять возврат отмеченного");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("всё возвращено")).toBe(true);
+  expect(p.text()).toContain("заявка на ремонт №");
+  await p.go("#issues/holders");
+  expect(await p.waitText("Вся техника на складе")).toBe(true);
+});
+
 test("выход забывает токен", async () => {
   const p = await open(w.t.token);
   const a = [...p.doc.querySelectorAll("a")].find((x: any) => x.textContent === "Выйти") as any;

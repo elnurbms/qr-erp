@@ -103,11 +103,16 @@ export async function openRepairOf(tx: Sql, unitId: string) {
 
 export async function createRepair(sql: Sql, ctx: Ctx, b: any) {
   requireRole(ctx, "storekeeper");
+  return inTx(sql, (tx) => createRepairTx(tx, ctx, b));
+}
+
+/** Создание заявки внутри чужой транзакции (например, при возврате сломанной техники) */
+export async function createRepairTx(tx: Sql, ctx: Ctx, b: any) {
   const kind = b?.kind ?? "repair";
   if (!["repair", "maintenance"].includes(kind)) throw new HttpError(400, "bad_kind", "Вид заявки: ремонт или ТО");
   const photo = photoOf(b?.photo);
   if (b?.due_on != null && !isDate(b.due_on)) throw new HttpError(400, "bad_date", "Срок: ГГГГ-ММ-ДД");
-  return inTx(sql, async (tx) => {
+  {
     const u = await unitFor(tx, ctx.tenantId, b?.unit, true);
     if (!ACTIVE.includes(u.condition)) throw new HttpError(409, "unit_gone", `${u.inv_no} списана или возвращена`);
     const busy = await openRepairOf(tx, u.id);
@@ -133,7 +138,7 @@ export async function createRepair(sql: Sql, ctx: Ctx, b: any) {
     await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "create", objectType: "repair", objectId: r.id,
                       after: { number, unit: u.inv_no, kind, problem } });
     return { id: r.id, number, under_warranty: !!w?.ok };
-  });
+  }
 }
 
 /** Отдать в работу: кто чинит и до какого числа. Единица переходит в «в ремонте» */

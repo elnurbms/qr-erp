@@ -113,5 +113,14 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   check("ремонт и ТО: заявка, закрытие, кому пора на ТО", [cond1, (await ok("GET", `${W}/units/${u2.id}`)).condition, (await ok("GET", `${W}/repairs/${rep.id}`)).status,
     due.some((d: any) => d.unit_id === u2.id && d.plan === "Smoke ТО")], ["needs_repair", "used", "done", true]);
 
+  const site = await ok("POST", `${W}/sites`, { name: `Smoke объект ${s}` });
+  const iss = await ok("POST", `${W}/issues`, { units: [u2.id], site_id: site.id, due_back: "2000-01-01" });
+  const heldBy = (await ok("GET", `${W}/units/${u2.id}`)).holder?.site;
+  const overdueNow = (await ok("GET", `${W}/issues/on-hand?site_id=${site.id}&overdue=1`)).length;
+  const ret = await ok("POST", `${W}/issues/${iss.id}/return`, { lines: [{ unit: u2.id, condition: "used" }] });
+  await ok("PATCH", `${W}/sites/${site.id}`, { active: false });
+  check("выдача на объект и возврат", [heldBy, overdueNow, ret.returned, (await ok("GET", `${W}/units/${u2.id}`)).holder, (await ok("GET", `${W}/issues/${iss.id}`)).status],
+    [`Smoke объект ${s}`, 1, 1, null, "closed"]);
+
   return fails;
 }
