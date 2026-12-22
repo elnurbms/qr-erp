@@ -1,0 +1,66 @@
+# QR ERP — ядро и склад
+
+Отдельный сервис ERP (не касса). Bun + TypeScript + Postgres. Схемы `core` (общее ядро) и `wh` (склад).
+Спецификация: «Складской модуль QR ERP: спецификация», архитектура: «QR ERP: архитектура и модули».
+
+## Запуск
+
+```
+bun install
+DATABASE_URL=postgres://… bun src/migrate.ts          # схемы и таблицы
+DATABASE_URL=postgres://… bun src/bootstrap.ts "Группа" "Владелец"   # аккаунт и токен владельца (печатается один раз)
+DATABASE_URL=postgres://… PORT=3000 bun src/server.ts
+```
+
+## Тесты
+
+Нужен пустой Postgres (тесты пересоздают схемы `core` и `wh`):
+
+```
+TEST_DATABASE_URL=postgres://… bun test
+bunx tsc -p .
+```
+
+## Правила, на которых держится учёт
+
+- Остаток меняется только проведением документа; журнал `wh.moves` и `core.audit_log` нельзя изменить или удалить (триггер).
+- `wh.balances` = сумма `wh.moves` по количеству и стоимости, `wh.batch_stock` = сумма по партиям (проверяется в тестах).
+- Суммы — целые гяпики, количества — 3 знака, в коде считаются целыми тысячными.
+- Остатки блокируются в одном порядке, поэтому параллельные продажи и перемещения не теряют движения и не блокируют друг друга.
+- Чек с тем же `source` и `external_id` проводится один раз; с другими строками — ошибка 409.
+- Касса не блокируется: продажа при нуле уходит в минус и даёт событие `wh.stock.negative`.
+
+## API (кратко)
+
+Все запросы с `Authorization: Bearer <токен>`.
+
+| Метод | Путь |
+| --- | --- |
+| POST | /api/wh/v1/sales |
+| POST | /api/wh/v1/sales/{source}/{external_id}/returns |
+| DELETE | /api/wh/v1/sales/{source}/{external_id} |
+| POST | /api/wh/v1/sales/{source}/{external_id}/post (отложенный чек) |
+| GET | /api/wh/v1/stock?warehouse_id&item&at&changed_since |
+| GET | /api/wh/v1/barcodes/{code} |
+| PUT | /api/wh/v1/recipes/{item} |
+| POST | /api/wh/v1/docs, /docs/{id}/post, /docs/{id}/cancel |
+| POST | /api/wh/v1/transfers/{id}/receive |
+| POST/PUT/GET | /api/wh/v1/counts, /counts/{id}/lines, /counts/{id}, /counts/{id}/complete |
+| GET | /api/wh/v1/reports/{name}?format=json\|xlsx\|csv — turnover, item-card, plan-fact, margin, write-offs, count-results, below-min, expiring |
+| POST | /api/core/v1/import — товары, тех. карты и начальные остатки из Excel или CSV (всё или ничего, `dry_run` для проверки) |
+| GET | /api/core/v1/import/template — шаблон Excel с примерами |
+| POST | /api/core/v1/users, companies, locations, partners, items, webhooks; /api/wh/v1/warehouses, reasons |
+| PUT | /api/core/v1/companies/{id}/closed-until, /api/core/v1/settings/{key}, /api/wh/v1/stock-rules |
+
+## Сборка для Railway Function
+
+```
+bun scripts/build.ts      # dist/index.tsx, один файл, не больше 96 000 байт
+```
+
+Тестовый сервер erp-test проверяет себя при запуске, если `SELF_CHECK=1` (14 проверок, итог в логах).
+Сейчас файл занимает около 95 КБ из 96: следующий модуль нужно выносить в обычный сервис.
+
+## Что ещё не сделано (по спецификации)
+
+Этап 2 и 3; розничная сумма в отчёте об остатках (нет розничных цен); интерфейс.

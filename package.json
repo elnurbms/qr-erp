@@ -1,0 +1,14 @@
+{
+  "name": "qr-erp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "migrate": "bun src/migrate.ts",
+    "start": "bun src/server.ts",
+    "test": "bun test --timeout 30000"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "5"
+  }
+}

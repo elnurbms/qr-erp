@@ -1,0 +1,111 @@
+import type { Sql } from "./db";
+import { authenticate, type Ctx } from "./core/auth";
+import * as admin from "./core/admin";
+import { HttpError } from "./qty";
+import * as docs from "./wh/docs";
+import * as sales from "./wh/sales";
+import * as counts from "./wh/counts";
+import * as catalog from "./wh/catalog";
+import * as reports from "./wh/reports";
+import { importFile, importTemplate } from "./core/importer";
+import { writeCsv, writeXlsx } from "./core/xlsx";
+
+type Handler = (a: { sql: Sql; ctx: Ctx; body: any; p: string[]; q: URLSearchParams }) => Promise<unknown>;
+const routes: Array<[string, RegExp, Handler, number?]> = [];
+const r = (m: string, path: string, h: Handler, status?: number) =>
+  routes.push([m, new RegExp("^" + path.replace(/:[a-z_]+/g, "([^/]+)") + "$"), h, status]);
+
+// ядро
+r("POST", "/api/core/v1/users", ({ sql, ctx, body }) => admin.createUser(sql, ctx, body), 201);
+r("POST", "/api/core/v1/companies", ({ sql, ctx, body }) => admin.createCompany(sql, ctx, body), 201);
+r("PUT", "/api/core/v1/companies/:id/closed-until", ({ sql, ctx, body, p }) => admin.closePeriod(sql, ctx, p[0], body));
+r("POST", "/api/core/v1/locations", ({ sql, ctx, body }) => admin.createLocation(sql, ctx, body), 201);
+r("POST", "/api/core/v1/partners", ({ sql, ctx, body }) => admin.createPartner(sql, ctx, body), 201);
+r("POST", "/api/core/v1/items", ({ sql, ctx, body }) => admin.createItem(sql, ctx, body), 201);
+r("PUT", "/api/core/v1/settings/:key", ({ sql, ctx, body, p }) => admin.putSetting(sql, ctx, p[0], body?.value));
+r("POST", "/api/core/v1/webhooks", ({ sql, ctx, body }) => admin.createWebhook(sql, ctx, body), 201);
+// склад
+const W = "/api/wh/v1";
+r("POST", `${W}/warehouses`, ({ sql, ctx, body }) => admin.createWarehouse(sql, ctx, body), 201);
+r("POST", `${W}/reasons`, ({ sql, ctx, body }) => admin.createReason(sql, ctx, body), 201);
+r("PUT", `${W}/stock-rules`, ({ sql, ctx, body }) => admin.putStockRule(sql, ctx, body));
+r("PUT", `${W}/recipes/:item`, ({ sql, ctx, body, p }) => catalog.putRecipe(sql, ctx, decodeURIComponent(p[0]), body));
+r("POST", `${W}/sales`, ({ sql, ctx, body }) => sales.recordSale(sql, ctx, body), 201);
+r("POST", `${W}/sales/:source/:ext/returns`, ({ sql, ctx, body, p }) => sales.returnSale(sql, ctx, p[0], decodeURIComponent(p[1]), body), 201);
+r("POST", `${W}/sales/:source/:ext/post`, ({ sql, ctx, p }) => sales.postHeldSale(sql, ctx, p[0], decodeURIComponent(p[1])));
+r("DELETE", `${W}/sales/:source/:ext`, ({ sql, ctx, p }) => sales.cancelSale(sql, ctx, p[0], decodeURIComponent(p[1])));
+r("GET", `${W}/stock`, ({ sql, ctx, q }) => catalog.getStock(sql, ctx, q));
+r("GET", `${W}/barcodes/:code`, ({ sql, ctx, p }) => catalog.lookupBarcode(sql, ctx, decodeURIComponent(p[0])));
+r("POST", `${W}/docs`, ({ sql, ctx, body }) => docs.createDraft(sql, ctx, body), 201);
+r("POST", `${W}/docs/:id/post`, ({ sql, ctx, p }) => docs.postDoc(sql, ctx, p[0]));
+r("POST", `${W}/docs/:id/cancel`, ({ sql, ctx, p }) => docs.cancelDoc(sql, ctx, p[0]));
+r("POST", `${W}/transfers/:id/receive`, ({ sql, ctx, body, p }) => docs.receiveTransfer(sql, ctx, p[0], body?.lines), 201);
+r("POST", `${W}/counts`, ({ sql, ctx, body }) => counts.startCount(sql, ctx, body), 201);
+r("PUT", `${W}/counts/:id/lines`, ({ sql, ctx, body, p }) => counts.putCountLines(sql, ctx, p[0], body?.lines));
+r("GET", `${W}/counts/:id`, ({ sql, ctx, p }) => counts.getCount(sql, ctx, p[0]));
+r("POST", `${W}/counts/:id/complete`, ({ sql, ctx, p }) => counts.completeCount(sql, ctx, p[0]));
+r("GET", `${W}/reports/:name`, async ({ sql, ctx, p, q }) => {
+  const name = p[0];
+  const fn = name === "turnover" ? catalog.turnover : reports.REPORTS[name];
+  if (!fn) throw new HttpError(404, "not_found", "Нет такого отчёта");
+  const rows = (await fn(sql, ctx, q)) as Array<Record<string, unknown>>;
+  const format = q.get("format") ?? "json";
+  if (format === "json") return rows;
+  if (format !== "xlsx" && format !== "csv") throw new HttpError(400, "bad_format", "format: json, xlsx или csv");
+  return exportRows(name, rows, format);
+});
+// импорт товаров, тех. карт и остатков из Excel или CSV
+r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
+r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const file = (data: Uint8Array | string, name: string) => new Response(data as BodyInit, { headers: {
+  "content-type": typeof data === "string" ? "text/csv; charset=utf-8" : XLSX,
+  "content-disposition": `attachment; filename="${name}"` } });
+
+/** Отчёт в Excel или CSV: русские заголовки, суммы в манатах */
+function exportRows(name: string, rows: Array<Record<string, unknown>>, format: "xlsx" | "csv") {
+  const keys = rows.length ? Object.keys(rows[0]).filter((k) => !k.endsWith("_id") || k === "count_id") : [];
+  const table: unknown[][] = [keys.map((k) => reports.TITLES[k] ?? k)];
+  for (const row of rows) table.push(keys.map((k) => {
+    const v = row[k];
+    return reports.MONEY.has(k) && typeof v === "number" ? v / 100 : v;
+  }));
+  const stamp = new Date().toISOString().slice(0, 10);
+  return format === "csv" ? file(writeCsv(table), `${name}-${stamp}.csv`) : file(writeXlsx([{ name, rows: table }]), `${name}-${stamp}.xlsx`);
+}
+
+const json = (status: number, data: unknown) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+
+// Отпечаток запущенного файла: по нему видно, что на сервере ровно та сборка, что проверялась
+let buildId: Promise<string> | null = null;
+const getBuildId = () => (buildId ??= Bun.file(Bun.main).bytes()
+  .then((b) => new Bun.CryptoHasher("sha256").update(b).digest("hex").slice(0, 16))
+  .catch(() => "unknown"));
+
+export function makeHandler(sql: Sql) {
+  return async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/health") return json(200, { ok: true, build: await getBuildId() });
+    try {
+      const route = routes.find(([m, re]) => m === req.method && re.test(url.pathname));
+      if (!route) return json(404, { error: "not_found", message: "Нет такого метода" });
+      const ctx = await authenticate(sql, req.headers.get("authorization"));
+      let body: any = undefined;
+      if (req.method !== "GET" && req.method !== "DELETE") {
+        const text = await req.text();
+        if (text.length > 1_000_000) throw new HttpError(413, "too_large", "Слишком большой запрос");
+        try { body = text ? JSON.parse(text) : {}; } catch { throw new HttpError(400, "bad_json", "Тело запроса не JSON"); }
+      }
+      const p = url.pathname.match(route[1])!.slice(1);
+      const res = await route[2]({ sql, ctx, body, p, q: url.searchParams });
+      return res instanceof Response ? res : json(route[3] ?? 200, res);
+    } catch (e: any) {
+      if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...(e as any).details ? { details: (e as any).details } : {} });
+      if (e?.errno === "23505" || e?.code === "23505") return json(409, { error: "conflict", message: "Запись уже есть" });
+      console.error(e);
+      return json(500, { error: "internal", message: "Внутренняя ошибка" });
+    }
+  };
+}
