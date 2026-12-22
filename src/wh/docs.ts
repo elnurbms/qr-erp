@@ -4,6 +4,7 @@ import { audit, emit } from "../core/events";
 import { requireRole, type Ctx } from "../core/auth";
 import { HttpError, fromMilli, mulDiv, mulMilli, toMilli, type Milli } from "../qty";
 import { applyMoves, lockBalances, reverseDoc, type MoveReq } from "./ledger";
+import * as units from "./units";
 
 export const MANUAL_TYPES = ["receipt", "write_off", "transfer", "return_to_supplier", "surplus", "opening"] as const;
 type ManualType = (typeof MANUAL_TYPES)[number];
@@ -33,7 +34,7 @@ export async function transitWarehouse(tx: Sql, tenantId: string, companyId: str
 
 export interface DocLineIn {
   item: string; pack_id?: string; qty: string | number; price?: number;
-  lot_no?: string; expires_at?: string; return_to_stock?: boolean;
+  lot_no?: string; expires_at?: string; return_to_stock?: boolean; units?: unknown;
 }
 export interface DocIn {
   type: ManualType; doc_date?: string; warehouse_from?: string; warehouse_to?: string;
@@ -95,9 +96,11 @@ export async function createDraft(sql: Sql, ctx: Ctx, body: DocIn) {
       if (l.price !== undefined && (!Number.isInteger(l.price) || l.price < 0))
         throw new HttpError(400, "bad_price", "Цена — целое число гяпиков, не меньше нуля");
       if (t === "receipt" && l.price === undefined) throw new HttpError(400, "no_price", "В приёмке нужна цена закупки");
-      await tx`insert into wh.doc_lines (doc_id, tenant_id, line_no, item_id, pack_id, qty, qty_base, price, lot_no, expires_at)
+      const unitSpec = await units.checkDraftUnits(tx, ctx, t, item, fromMilli(qtyBase), from?.id ?? null, l.units);
+      await tx`insert into wh.doc_lines (doc_id, tenant_id, line_no, item_id, pack_id, qty, qty_base, price, lot_no, expires_at, units)
                values (${doc.id}, ${ctx.tenantId}, ${++n}, ${item.id}, ${l.pack_id ?? null}, ${fromMilli(qty)},
-                       ${fromMilli(qtyBase)}, ${l.price ?? null}, ${l.lot_no ?? null}, ${l.expires_at ?? null})`;
+                       ${fromMilli(qtyBase)}, ${l.price ?? null}, ${l.lot_no ?? null}, ${l.expires_at ?? null},
+                       ${unitSpec === null ? null : JSON.stringify(unitSpec)}::text::jsonb)`;
     }
     await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "create",
                       objectType: "doc", objectId: doc.id, after: body });
@@ -176,6 +179,7 @@ export async function postDoc(sql: Sql, ctx: Ctx, id: string) {
         warehouseId: transit, itemId: m.itemId, qty: -m.qty, cost: -m.cost, batch: m.batchId, lineId: m.lineId,
       })));
     }
+    await units.onPost(tx, ctx, d);
     await tx`update wh.docs set status = 'posted', posted_at = now() where id = ${id}`;
     await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "post", objectType: "doc", objectId: id });
     await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: id, type: d.type });
@@ -199,6 +203,7 @@ export async function cancelDoc(sql: Sql, ctx: Ctx, id: string) {
     }
     if (d.status === "posted") {
       await checkPeriod(tx, ctx, d.company_id, new Date(d.doc_date));
+      await units.onCancel(tx as unknown as Sql, ctx, d);
       await reverseDoc(tx, ctx.tenantId, id, d.doc_date);
     }
     await tx`update wh.docs set status = 'cancelled', cancelled_at = now() where id = ${id}`;
@@ -259,6 +264,7 @@ export async function receiveTransfer(sql: Sql, ctx: Ctx, id: string, received: 
       }
     }
     await applyMoves(tx, ctx.tenantId, rd.id, rd.doc_date, reqs);
+    await units.onTransferReceive(tx as unknown as Sql, ctx, d, rd.id, got, sent);
     await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "receive", objectType: "doc",
                       objectId: rd.id, after: { transfer_id: id, shortage_cost: shortage } });
     await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: rd.id, type: "transfer_receive", shortage_cost: shortage });

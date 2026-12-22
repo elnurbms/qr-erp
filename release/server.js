@@ -1,4 +1,16 @@
 // @bun
+var __esm = (fn, res, err) => () => {
+  if (fn)
+    try {
+      res = fn(fn = 0);
+    } catch (e) {
+      err = [e];
+    }
+  if (err)
+    throw err[0];
+  return res;
+};
+
 // src/db.ts
 var {SQL } = globalThis.Bun;
 function connect(url = process.env.DATABASE_URL) {
@@ -10,6 +22,984 @@ function inTx(sql, fn) {
   const any = sql;
   return typeof any.savepoint === "function" ? any.savepoint(fn) : any.begin(fn);
 }
+var init_db = () => {};
+
+// src/qty.ts
+function toMilli(v) {
+  const s = typeof v === "number" ? v.toFixed(3) : v.trim();
+  if (!/^-?\d+(\.\d+)?$/.test(s))
+    throw new HttpError(400, "bad_quantity", `\u041D\u0435\u0432\u0435\u0440\u043D\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E: ${v}`);
+  const neg = s.startsWith("-");
+  const [i, f = ""] = (neg ? s.slice(1) : s).split(".");
+  if (f.length > 3 && /[1-9]/.test(f.slice(3)))
+    throw new HttpError(400, "bad_quantity", `\u0411\u043E\u043B\u044C\u0448\u0435 \u0442\u0440\u0451\u0445 \u0437\u043D\u0430\u043A\u043E\u0432 \u043F\u043E\u0441\u043B\u0435 \u0437\u0430\u043F\u044F\u0442\u043E\u0439: ${v}`);
+  const m = Number(i) * 1000 + Number((f + "000").slice(0, 3));
+  if (!Number.isSafeInteger(m))
+    throw new HttpError(400, "bad_quantity", `\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E: ${v}`);
+  return neg ? -m : m;
+}
+function fromMilli(m) {
+  const neg = m < 0;
+  const a = Math.abs(m);
+  return `${neg ? "-" : ""}${Math.floor(a / 1000)}.${String(a % 1000).padStart(3, "0")}`;
+}
+function mulMilli(a, b) {
+  const p = BigInt(a) * BigInt(b);
+  const q = p / 1000n;
+  const r = p % 1000n;
+  const adj = (r < 0n ? -r : r) * 2n >= 1000n ? p < 0n ? -1n : 1n : 0n;
+  return Number(q + adj);
+}
+function mulDiv(a, num, den) {
+  if (den === 0)
+    throw new Error("division by zero");
+  const p = BigInt(a) * BigInt(num);
+  const d = BigInt(den);
+  let q = p / d;
+  const r = p % d;
+  const twice = (r < 0n ? -r : r) * 2n;
+  const dd = d < 0n ? -d : d;
+  if (twice >= dd)
+    q += p < 0n !== d < 0n ? -1n : 1n;
+  return Number(q);
+}
+var HttpError;
+var init_qty = __esm(() => {
+  HttpError = class HttpError extends Error {
+    status;
+    code;
+    constructor(status, code, message) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  };
+});
+
+// src/core/auth.ts
+async function hashToken(token) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Buffer.from(buf).toString("hex");
+}
+async function authenticate(sql, header) {
+  const m = header?.match(/^Bearer\s+(\S+)$/);
+  if (!m)
+    throw new HttpError(401, "unauthorized", "\u041D\u0443\u0436\u0435\u043D \u0442\u043E\u043A\u0435\u043D");
+  const rows = await sql`
+    select t.tenant_id, u.id as user_id, u.role
+    from core.api_tokens t join core.users u on u.id = t.user_id and u.tenant_id = t.tenant_id
+    where t.token_hash = ${await hashToken(m[1])}`;
+  if (!rows.length)
+    throw new HttpError(401, "unauthorized", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D");
+  return { tenantId: rows[0].tenant_id, userId: rows[0].user_id, role: rows[0].role };
+}
+function requireRole(ctx, min) {
+  if (rank[ctx.role] < rank[min])
+    throw new HttpError(403, "forbidden", "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432");
+}
+function canSeeCost(ctx) {
+  return rank[ctx.role] >= rank.storekeeper;
+}
+var rank;
+var init_auth = __esm(() => {
+  init_qty();
+  rank = { device: 0, cashier: 1, storekeeper: 2, manager: 3, owner: 4 };
+});
+
+// src/core/events.ts
+async function emit(tx, tenantId, event, payload) {
+  const [row] = await tx`
+    insert into core.outbox (tenant_id, module, event, payload)
+    values (${tenantId}, ${event.split(".")[0]}, ${event}, ${JSON.stringify(payload)}::text::jsonb)
+    returning id`;
+  await tx`
+    insert into core.outbox_deliveries (outbox_id, webhook_id)
+    select ${row.id}, w.id from core.webhooks w
+    where w.tenant_id = ${tenantId} and ${event} = any(w.events)`;
+  return row.id;
+}
+async function audit(tx, a) {
+  await tx`
+    insert into core.audit_log (tenant_id, module, user_id, action, object_type, object_id, before, after)
+    values (${a.tenantId}, ${a.module}, ${a.userId ?? null}, ${a.action}, ${a.objectType}, ${a.objectId ?? null},
+            ${a.before === undefined ? null : JSON.stringify(a.before)}::text::jsonb,
+            ${a.after === undefined ? null : JSON.stringify(a.after)}::text::jsonb)`;
+}
+
+// src/wh/ledger.ts
+async function lockBalances(tx, tenantId, pairs) {
+  const uniq = [...new Map(pairs.map((p) => [key(p[0], p[1]), p])).values()].sort((a, b) => a[0] + a[1] < b[0] + b[1] ? -1 : 1);
+  const out = new Map;
+  for (const [w, i] of uniq) {
+    await tx`insert into wh.balances (tenant_id, warehouse_id, item_id) values (${tenantId}, ${w}, ${i})
+             on conflict (warehouse_id, item_id) do nothing`;
+    const [b] = await tx`select qty, cost, last_unit_cost from wh.balances
+                         where warehouse_id = ${w} and item_id = ${i} for update`;
+    out.set(key(w, i), {
+      qty: toMilli(b.qty),
+      cost: Number(b.cost),
+      last: b.last_unit_cost === null ? null : Math.round(Number(b.last_unit_cost) * UNIT_SCALE)
+    });
+  }
+  return out;
+}
+function avgCostFor(b, q) {
+  if (b.qty > 0 && b.cost >= 0) {
+    if (q <= b.qty)
+      return mulDiv(b.cost, q, b.qty);
+    return b.cost + mulDiv(b.cost, q - b.qty, b.qty);
+  }
+  return b.last === null ? 0 : mulDiv(b.last, q, UNIT_SCALE * 1000);
+}
+function applyToBalance(b, dq, explicitCost, exactDelta) {
+  const { qty: oldQty, cost: oldCost } = b;
+  const newQty = oldQty + dq;
+  let newCost;
+  if (exactDelta !== undefined) {
+    newCost = oldCost + exactDelta;
+  } else if (dq > 0) {
+    const inCost = explicitCost ?? avgCostFor(b, dq);
+    if (oldQty < 0 && newQty > 0)
+      newCost = mulDiv(inCost, newQty, dq);
+    else
+      newCost = oldCost + inCost;
+    if (dq > 0 && inCost >= 0)
+      b.last = mulDiv(inCost, UNIT_SCALE * 1000, dq);
+  } else {
+    const outCost = explicitCost ?? avgCostFor(b, -dq);
+    newCost = oldCost - outCost;
+  }
+  if (newQty === 0)
+    newCost = 0;
+  if (newQty > 0 && newCost < 0)
+    newCost = 0;
+  if (newQty > 0)
+    b.last = mulDiv(newCost, UNIT_SCALE * 1000, newQty);
+  b.qty = newQty;
+  b.cost = newCost;
+  return newCost - oldCost;
+}
+async function allocateBatches(tx, warehouseId, itemId, q, partnerId) {
+  const rows = partnerId ? await tx`select s.batch_id, s.qty, b.unit_cost from wh.batch_stock s join wh.batches b on b.id = s.batch_id
+               where s.warehouse_id = ${warehouseId} and s.item_id = ${itemId} and s.qty > 0 and b.partner_id = ${partnerId}
+               order by b.expires_at nulls last, b.received_at, b.id` : await tx`select s.batch_id, s.qty, b.unit_cost from wh.batch_stock s join wh.batches b on b.id = s.batch_id
+               where s.warehouse_id = ${warehouseId} and s.item_id = ${itemId} and s.qty > 0
+               order by b.expires_at nulls last, b.received_at, b.id`;
+  const parts = [];
+  let left = q;
+  for (const r of rows) {
+    if (left <= 0)
+      break;
+    const take = Math.min(left, toMilli(r.qty));
+    parts.push({
+      batchId: r.batch_id,
+      qty: take,
+      unitCost: r.unit_cost == null ? undefined : Math.round(Number(r.unit_cost) * UNIT_SCALE)
+    });
+    left -= take;
+  }
+  if (left > 0)
+    parts.push({ batchId: null, qty: left });
+  return parts;
+}
+async function applyMoves(tx, tenantId, docId, movedAt, reqs) {
+  const bals = await lockBalances(tx, tenantId, reqs.map((r) => [r.warehouseId, r.itemId]));
+  const before = new Map([...bals].map(([k, b]) => [k, b.qty]));
+  const moves = [];
+  for (const r of reqs) {
+    if (r.qty === 0)
+      continue;
+    const b = bals.get(key(r.warehouseId, r.itemId));
+    let parts;
+    if (r.qty < 0 && (r.batch === "auto" || r.batch?.startsWith("partner:"))) {
+      const partner = r.batch.startsWith("partner:") ? r.batch.slice(8) : null;
+      parts = (await allocateBatches(tx, r.warehouseId, r.itemId, -r.qty, partner)).map((p) => ({ ...p, qty: -p.qty }));
+    } else {
+      parts = [{ batchId: r.batch && r.batch !== "auto" ? r.batch : null, qty: r.qty }];
+    }
+    const total = r.exactCostDelta ?? r.cost;
+    let costLeft = total;
+    for (let pi = 0;pi < parts.length; pi++) {
+      const p = parts[pi];
+      let partCost;
+      if (r.costFromBatch && p.unitCost !== undefined && total === undefined) {
+        partCost = mulDiv(p.unitCost, Math.abs(p.qty), UNIT_SCALE * 1000);
+      } else if (total !== undefined) {
+        partCost = pi === parts.length - 1 ? costLeft : mulDiv(total, Math.abs(p.qty), Math.abs(r.qty));
+        costLeft -= partCost;
+      }
+      const delta = r.exactCostDelta !== undefined ? applyToBalance(b, p.qty, undefined, partCost) : applyToBalance(b, p.qty, partCost);
+      if (p.batchId) {
+        await tx`insert into wh.batch_stock (tenant_id, warehouse_id, batch_id, item_id, qty)
+                 values (${tenantId}, ${r.warehouseId}, ${p.batchId}, ${r.itemId}, ${fromMilli(p.qty)})
+                 on conflict (warehouse_id, batch_id) do update set qty = wh.batch_stock.qty + excluded.qty`;
+      }
+      const [m] = await tx`
+        insert into wh.moves (tenant_id, doc_id, line_id, item_id, warehouse_id, batch_id, qty, cost, moved_at, reverses)
+        values (${tenantId}, ${docId}, ${r.lineId ?? null}, ${r.itemId}, ${r.warehouseId}, ${p.batchId},
+                ${fromMilli(p.qty)}, ${delta}, ${movedAt}, ${r.reverses ?? null})
+        returning id`;
+      moves.push({
+        id: String(m.id),
+        warehouseId: r.warehouseId,
+        itemId: r.itemId,
+        batchId: p.batchId,
+        qty: p.qty,
+        cost: delta,
+        lineId: r.lineId ?? null
+      });
+    }
+  }
+  const changed = [];
+  for (const [k, b] of bals) {
+    const [w, i] = k.split("|");
+    await tx`update wh.balances set qty = ${fromMilli(b.qty)}, cost = ${b.cost},
+             last_unit_cost = ${b.last === null ? null : (b.last / UNIT_SCALE).toFixed(4)}
+             where warehouse_id = ${w} and item_id = ${i}`;
+    const was = before.get(k);
+    if (was !== b.qty)
+      changed.push({ warehouseId: w, itemId: i, before: was, after: b.qty });
+  }
+  await emitStockEvents(tx, tenantId, changed);
+  return { moves, changed };
+}
+async function emitStockEvents(tx, tenantId, changed) {
+  for (const c of changed) {
+    const base = { warehouse_id: c.warehouseId, item_id: c.itemId, qty: fromMilli(c.after) };
+    await emit(tx, tenantId, "wh.stock.changed", base);
+    if (c.after < 0 && c.before >= 0)
+      await emit(tx, tenantId, "wh.stock.negative", base);
+    const [rule] = await tx`select min_qty from wh.stock_rules where warehouse_id = ${c.warehouseId} and item_id = ${c.itemId}`;
+    if (rule?.min_qty != null) {
+      const min = toMilli(rule.min_qty);
+      if (c.after < min && c.before >= min)
+        await emit(tx, tenantId, "wh.stock.below_min", { ...base, min_qty: rule.min_qty });
+    }
+  }
+}
+async function reverseDoc(tx, tenantId, docId, movedAt) {
+  const orig = await tx`
+    select m.* from wh.moves m
+    where m.doc_id = ${docId} and m.reverses is null
+      and not exists (select 1 from wh.moves r where r.reverses = m.id)
+    order by m.id`;
+  const reqs = orig.map((m) => ({
+    warehouseId: m.warehouse_id,
+    itemId: m.item_id,
+    qty: -toMilli(m.qty),
+    exactCostDelta: -Number(m.cost),
+    batch: m.batch_id,
+    lineId: m.line_id,
+    reverses: String(m.id)
+  }));
+  return applyMoves(tx, tenantId, docId, movedAt, reqs);
+}
+var UNIT_SCALE = 1e4, key = (w, i) => `${w}|${i}`;
+var init_ledger = __esm(() => {
+  init_qty();
+});
+
+// src/wh/units.ts
+function wholeCount(qtyBase, code) {
+  const m = toMilli(qtyBase);
+  if (m % 1000 !== 0)
+    throw new HttpError(400, "units_whole", `${code}: \u0442\u0435\u0445\u043D\u0438\u043A\u0430 \u0441 \u043D\u043E\u043C\u0435\u0440\u0430\u043C\u0438 \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0446\u0435\u043B\u044B\u043C\u0438 \u0448\u0442\u0443\u043A\u0430\u043C\u0438`);
+  return m / 1000;
+}
+async function checkDraftUnits(tx, ctx, type, item, qtyBase, warehouseFrom, given) {
+  const [it] = await tx`select track_units from core.items where id = ${item.id}`;
+  if (!it?.track_units) {
+    if (given !== undefined && given !== null)
+      throw new HttpError(400, "not_unit_item", `${item.code}: \u0443 \u0442\u043E\u0432\u0430\u0440\u0430 \u043D\u0435\u0442 \u0443\u0447\u0451\u0442\u0430 \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C`);
+    return null;
+  }
+  const n = wholeCount(qtyBase, item.code);
+  if (IN_TYPES.includes(type)) {
+    const specs = given === undefined || given === null ? [] : given;
+    if (!Array.isArray(specs) || specs.length > n)
+      throw new HttpError(400, "bad_units", `${item.code}: \u0435\u0434\u0438\u043D\u0438\u0446 \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E`);
+    const out = specs.map((u) => {
+      const serial = u?.serial_no == null || u.serial_no === "" ? null : String(u.serial_no).trim().slice(0, 100);
+      const inv = u?.inv_no == null || u.inv_no === "" ? null : String(u.inv_no).trim().slice(0, 50);
+      const condition = u?.condition ?? "new";
+      if (!ACTIVE.includes(condition))
+        throw new HttpError(400, "bad_condition", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435");
+      return { serial_no: serial, inv_no: inv, condition };
+    });
+    const seen = new Set(out.flatMap((u) => [u.serial_no && "s:" + u.serial_no, u.inv_no && "i:" + u.inv_no].filter(Boolean)));
+    if (seen.size !== out.reduce((a, u) => a + (u.serial_no ? 1 : 0) + (u.inv_no ? 1 : 0), 0))
+      throw new HttpError(400, "duplicate_unit", `${item.code}: \u043D\u043E\u043C\u0435\u0440 \u043F\u043E\u0432\u0442\u043E\u0440\u044F\u0435\u0442\u0441\u044F`);
+    return out;
+  }
+  if (OUT_TYPES.includes(type)) {
+    if (!Array.isArray(given) || given.length !== n)
+      throw new HttpError(400, "units_required", `${item.code}: \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 ${n} \u0448\u0442. \u043F\u043E \u043D\u043E\u043C\u0435\u0440\u0430\u043C`);
+    const ids = [];
+    for (const ref of given) {
+      const u = await findUnit(tx, ctx.tenantId, ref);
+      if (!u || u.item_id !== item.id)
+        throw new HttpError(400, "unknown_unit", `\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430: ${ref}`);
+      if (!ACTIVE.includes(u.condition))
+        throw new HttpError(409, "unit_gone", `${u.inv_no} \u0443\u0436\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430`);
+      if (u.warehouse_id !== warehouseFrom)
+        throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u043D\u0435 \u043D\u0430 \u044D\u0442\u043E\u043C \u0441\u043A\u043B\u0430\u0434\u0435`);
+      if (ids.includes(u.id))
+        throw new HttpError(400, "duplicate_unit", `${u.inv_no} \u0432\u044B\u0431\u0440\u0430\u043D\u0430 \u0434\u0432\u0430\u0436\u0434\u044B`);
+      ids.push(u.id);
+    }
+    return ids;
+  }
+  return null;
+}
+async function findUnit(tx, tenantId, ref) {
+  if (typeof ref !== "string" || !ref)
+    return;
+  const [u] = isUuid2(ref) ? await tx`select * from wh.units where tenant_id = ${tenantId} and id = ${ref}` : await tx`select * from wh.units where tenant_id = ${tenantId} and inv_no = ${ref}`;
+  return u;
+}
+async function nextInvNo(tx, tenantId) {
+  for (;; ) {
+    const [c] = await tx`insert into core.counters (tenant_id, key, value) values (${tenantId}, 'inv_no', 1)
+      on conflict (tenant_id, key) do update set value = core.counters.value + 1 returning value`;
+    const no = "INV-" + String(c.value).padStart(6, "0");
+    const [busy] = await tx`select 1 from wh.units where tenant_id = ${tenantId} and inv_no = ${no}`;
+    if (!busy)
+      return no;
+  }
+}
+async function event(tx, ctx, unitId, e) {
+  await tx`insert into wh.unit_events (tenant_id, unit_id, kind, doc_id, from_condition, to_condition, from_warehouse, to_warehouse, reason, photo, user_id)
+    values (${ctx.tenantId}, ${unitId}, ${e.kind}, ${e.doc_id ?? null}, ${e.from_condition ?? null}, ${e.to_condition ?? null},
+            ${e.from_warehouse ?? null}, ${e.to_warehouse ?? null}, ${e.reason ?? null}, ${e.photo ?? null}, ${ctx.userId})`;
+}
+async function onPost(tx, ctx, d) {
+  const lines = await tx`select l.id, l.qty_base, l.units, i.code from wh.doc_lines l join core.items i on i.id = l.item_id
+    where l.doc_id = ${d.id} and i.track_units order by l.line_no`;
+  for (const l of lines) {
+    const n = wholeCount(l.qty_base, l.code);
+    const spec = typeof l.units === "string" ? JSON.parse(l.units) : l.units;
+    if (IN_TYPES.includes(d.type)) {
+      const [m] = await tx`select coalesce(sum(cost), 0) as c from wh.moves where line_id = ${l.id} and reverses is null and warehouse_id = ${d.warehouse_to}`;
+      const total = Number(m.c), base = Math.floor(total / n);
+      const [item] = await tx`select item_id from wh.doc_lines where id = ${l.id}`;
+      for (let k = 0;k < n; k++) {
+        const s = (spec ?? [])[k] ?? {};
+        const inv = s.inv_no ?? await nextInvNo(tx, ctx.tenantId);
+        const [dup] = await tx`select 1 from wh.units where tenant_id = ${ctx.tenantId} and inv_no = ${inv}`;
+        if (dup)
+          throw new HttpError(409, "duplicate_unit", `\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 ${inv} \u0443\u0436\u0435 \u0437\u0430\u043D\u044F\u0442`);
+        if (s.serial_no) {
+          const [ds] = await tx`select inv_no from wh.units where tenant_id = ${ctx.tenantId} and item_id = ${item.item_id}
+            and serial_no = ${s.serial_no} and condition <> 'voided'`;
+          if (ds)
+            throw new HttpError(409, "duplicate_unit", `\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 ${s.serial_no} \u0443\u0436\u0435 \u0435\u0441\u0442\u044C \u0443 ${ds.inv_no}`);
+        }
+        const condition = s.condition ?? "new";
+        const [u] = await tx`insert into wh.units (tenant_id, item_id, inv_no, serial_no, condition, warehouse_id, cost, created_doc_id)
+          values (${ctx.tenantId}, ${item.item_id}, ${inv}, ${s.serial_no ?? null}, ${condition}, ${d.warehouse_to},
+                  ${base + (k < total - base * n ? 1 : 0)}, ${d.id}) returning id`;
+        await event(tx, ctx, u.id, { kind: "created", doc_id: d.id, to_condition: condition, to_warehouse: d.warehouse_to });
+      }
+    } else if (OUT_TYPES.includes(d.type)) {
+      if (!Array.isArray(spec) || spec.length !== n)
+        throw new HttpError(400, "units_required", `${l.code}: \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 ${n} \u0448\u0442. \u043F\u043E \u043D\u043E\u043C\u0435\u0440\u0430\u043C`);
+      let transit = null;
+      if (d.type === "transfer") {
+        const [t] = await tx`select id from wh.warehouses where tenant_id = ${ctx.tenantId} and company_id = ${d.company_id} and kind = 'transit'`;
+        transit = t.id;
+      }
+      for (const id of spec) {
+        const [u] = await tx`select * from wh.units where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
+        if (!u || !ACTIVE.includes(u.condition))
+          throw new HttpError(409, "unit_gone", `${u?.inv_no ?? id} \u0443\u0436\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430`);
+        if (u.warehouse_id !== d.warehouse_from)
+          throw new HttpError(409, "unit_elsewhere", `${u.inv_no} \u043D\u0435 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u0435`);
+        if (d.type === "transfer") {
+          await tx`update wh.units set warehouse_id = ${transit} where id = ${id}`;
+          await event(tx, ctx, id, { kind: "moved", doc_id: d.id, from_warehouse: u.warehouse_id, to_warehouse: transit });
+        } else {
+          const to = d.type === "write_off" ? "written_off" : "returned";
+          await tx`update wh.units set condition = ${to}, warehouse_id = null where id = ${id}`;
+          await event(tx, ctx, id, { kind: to, doc_id: d.id, from_condition: u.condition, to_condition: to, from_warehouse: u.warehouse_id });
+        }
+      }
+    }
+  }
+}
+async function onCancel(tx, ctx, d) {
+  const evs = await tx`select e.*, u.inv_no from wh.unit_events e join wh.units u on u.id = e.unit_id
+    where e.doc_id = ${d.id} and e.kind <> 'cancelled' order by e.id for update of u`;
+  for (const e of evs) {
+    const [later] = await tx`select 1 from wh.unit_events where unit_id = ${e.unit_id} and id > ${e.id}`;
+    if (later)
+      throw new HttpError(409, "unit_used_later", `${e.inv_no} \u0443\u0436\u0435 \u0443\u0447\u0430\u0441\u0442\u0432\u043E\u0432\u0430\u043B\u0430 \u0432 \u0434\u0440\u0443\u0433\u0438\u0445 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044F\u0445; \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u0435 \u0438\u0445`);
+  }
+  for (const e of evs) {
+    if (e.kind === "created") {
+      await tx`update wh.units set condition = 'voided', warehouse_id = null where id = ${e.unit_id}`;
+      await event(tx, ctx, e.unit_id, { kind: "cancelled", doc_id: d.id, from_condition: e.to_condition, to_condition: "voided", from_warehouse: e.to_warehouse });
+    } else {
+      const cond = e.from_condition ?? undefined;
+      await tx`update wh.units set warehouse_id = ${e.from_warehouse}, condition = coalesce(${cond ?? null}, condition) where id = ${e.unit_id}`;
+      await event(tx, ctx, e.unit_id, {
+        kind: "cancelled",
+        doc_id: d.id,
+        from_condition: e.to_condition,
+        to_condition: e.from_condition,
+        from_warehouse: e.to_warehouse,
+        to_warehouse: e.from_warehouse
+      });
+    }
+  }
+}
+async function onTransferReceive(tx, ctx, transfer, receiveDocId, received, shipped) {
+  const evs = await tx`select e.unit_id, e.to_warehouse, u.item_id, u.inv_no from wh.unit_events e join wh.units u on u.id = e.unit_id
+    where e.doc_id = ${transfer.id} and e.kind = 'moved'`;
+  if (!evs.length)
+    return;
+  const items = new Set(evs.map((e) => e.item_id));
+  for (const it of items) {
+    const got = received.get(it) ?? 0;
+    if (got !== shipped.get(it))
+      throw new HttpError(409, "units_partial", "\u0422\u0435\u0445\u043D\u0438\u043A\u0443 \u0441 \u043D\u043E\u043C\u0435\u0440\u0430\u043C\u0438 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u044E\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E; \u043D\u0435\u0434\u043E\u0441\u0442\u0430\u0447\u0443 \u043E\u0444\u043E\u0440\u043C\u0438\u0442\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435\u043C \u043F\u043E\u0441\u043B\u0435 \u043F\u0440\u0438\u0451\u043C\u0430");
+  }
+  for (const e of evs) {
+    await tx`update wh.units set warehouse_id = ${transfer.warehouse_to} where id = ${e.unit_id}`;
+    await event(tx, ctx, e.unit_id, { kind: "moved", doc_id: receiveDocId, from_warehouse: e.to_warehouse, to_warehouse: transfer.warehouse_to });
+  }
+}
+async function listUnits(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const wid = q.get("warehouse_id"), cond = q.get("condition"), item = q.get("item");
+  if (wid && !isUuid2(wid))
+    throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  if (cond && ![...ACTIVE, ...GONE, "active"].includes(cond))
+    throw new HttpError(400, "bad_condition", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435");
+  let itemId = null;
+  if (item) {
+    const [it] = isUuid2(item) ? await sql`select id from core.items where tenant_id = ${ctx.tenantId} and id = ${item}` : await sql`select id from core.items where tenant_id = ${ctx.tenantId} and code = ${item}`;
+    if (!it)
+      throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    itemId = it.id;
+  }
+  const term = (q.get("q") ?? "").trim().slice(0, 100);
+  const like = "%" + term.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select u.id, u.inv_no, u.serial_no, u.condition, u.warehouse_id, w.name as warehouse, w.kind as warehouse_kind, u.cost, u.warranty_until,
+      u.photo is not null as has_photo, u.item_id, i.code, i.name, u.note,
+      (select max(e.at) from wh.unit_events e where e.unit_id = u.id) as last_event
+    from wh.units u join core.items i on i.id = u.item_id left join wh.warehouses w on w.id = u.warehouse_id
+    where u.tenant_id = ${ctx.tenantId} and u.condition <> 'voided'
+      and (${itemId}::uuid is null or u.item_id = ${itemId}::uuid)
+      and (${wid}::uuid is null or u.warehouse_id = ${wid}::uuid)
+      and (${cond}::text is null or (${cond}::text = 'active' and u.condition = any(${ACTIVE})) or u.condition = ${cond}::text)
+      and (${cond}::text is not null or u.condition = any(${ACTIVE}))
+      and (${term} = '' or u.inv_no ilike ${like} or u.serial_no ilike ${like} or i.name ilike ${like} or i.code ilike ${like})
+    order by i.name, u.inv_no limit 1000`;
+  return rows.map((r) => ({
+    ...r,
+    cost: seeCost ? r.cost == null ? null : Number(r.cost) : undefined,
+    warranty_until: r.warranty_until instanceof Date ? r.warranty_until.toISOString().slice(0, 10) : r.warranty_until,
+    in_transit: r.warehouse_kind === "transit"
+  }));
+}
+async function getUnit(sql, ctx, ref) {
+  requireRole(ctx, "cashier");
+  const u0 = await findUnit(sql, ctx.tenantId, ref);
+  if (!u0 || u0.condition === "voided")
+    throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+  const [u] = await sql`select u.*, i.code, i.name, i.base_uom, w.name as warehouse, w.kind as warehouse_kind
+    from wh.units u join core.items i on i.id = u.item_id left join wh.warehouses w on w.id = u.warehouse_id where u.id = ${u0.id}`;
+  const events = await sql`
+    select e.id, e.at, e.kind, e.doc_id, d.type as doc_type, d.number as doc_number, e.from_condition, e.to_condition,
+      wf.name as from_warehouse, wt.name as to_warehouse, e.reason, e.photo is not null as has_photo, us.name as user_name
+    from wh.unit_events e left join wh.docs d on d.id = e.doc_id left join wh.warehouses wf on wf.id = e.from_warehouse
+      left join wh.warehouses wt on wt.id = e.to_warehouse left join core.users us on us.id = e.user_id
+    where e.unit_id = ${u.id} order by e.id desc`;
+  const seeCost = canSeeCost(ctx);
+  return {
+    id: u.id,
+    inv_no: u.inv_no,
+    serial_no: u.serial_no,
+    condition: u.condition,
+    item_id: u.item_id,
+    code: u.code,
+    name: u.name,
+    warehouse_id: u.warehouse_id,
+    warehouse: u.warehouse,
+    in_transit: u.warehouse_kind === "transit",
+    photo: u.photo,
+    note: u.note,
+    warranty_until: u.warranty_until instanceof Date ? u.warranty_until.toISOString().slice(0, 10) : u.warranty_until,
+    attrs: typeof u.attrs === "string" ? JSON.parse(u.attrs) : u.attrs,
+    created_at: u.created_at,
+    ...seeCost ? { cost: u.cost == null ? null : Number(u.cost) } : {},
+    events: events.map((e) => ({
+      id: String(e.id),
+      at: e.at,
+      kind: e.kind,
+      doc_id: e.doc_id,
+      doc_type: e.doc_type,
+      doc_number: e.doc_number == null ? null : Number(e.doc_number),
+      from_condition: e.from_condition,
+      to_condition: e.to_condition,
+      from_warehouse: e.from_warehouse,
+      to_warehouse: e.to_warehouse,
+      reason: e.reason,
+      has_photo: e.has_photo,
+      user: e.user_name
+    }))
+  };
+}
+async function eventPhoto(sql, ctx, unitRef, eventId) {
+  requireRole(ctx, "cashier");
+  const u = await findUnit(sql, ctx.tenantId, unitRef);
+  if (!u || !/^\d{1,18}$/.test(eventId))
+    throw new HttpError(404, "not_found", "\u041D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E");
+  const [e] = await sql`select photo from wh.unit_events where unit_id = ${u.id} and id = ${eventId}`;
+  if (!e?.photo)
+    throw new HttpError(404, "not_found", "\u0424\u043E\u0442\u043E \u043D\u0435\u0442");
+  return { photo: e.photo };
+}
+function checkPhoto(p) {
+  if (p === undefined || p === null)
+    return null;
+  if (typeof p !== "string" || p.length > 400000 || !PHOTO.test(p))
+    throw new HttpError(400, "bad_photo", "\u0424\u043E\u0442\u043E: JPEG, PNG \u0438\u043B\u0438 WebP \u0434\u043E 300 \u041A\u0411");
+  return p;
+}
+async function changeCondition(sql, ctx, ref, b) {
+  requireRole(ctx, "storekeeper");
+  if (!ACTIVE.includes(b?.condition))
+    throw new HttpError(400, "bad_condition", "\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435: \u043D\u043E\u0432\u043E\u0435, \u0431/\u0443, \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430, \u0432 \u0440\u0435\u043C\u043E\u043D\u0442\u0435 \u0438\u043B\u0438 \u043D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435. \u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u2014 \u0447\u0435\u0440\u0435\u0437 \xAB\u0421\u043F\u0438\u0441\u0430\u0442\u044C\xBB");
+  if (typeof b.reason !== "string" || !b.reason.trim() || b.reason.length > 500)
+    throw new HttpError(400, "no_reason", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0440\u0438\u0447\u0438\u043D\u0443");
+  const photo = checkPhoto(b.photo);
+  return inTx(sql, async (tx) => {
+    const u0 = await findUnit(tx, ctx.tenantId, ref);
+    if (!u0)
+      throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+    const [u] = await tx`select * from wh.units where id = ${u0.id} for update`;
+    if (!ACTIVE.includes(u.condition))
+      throw new HttpError(409, "unit_gone", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430");
+    if (u.condition === b.condition)
+      return { id: u.id, condition: u.condition, already: true };
+    await tx`update wh.units set condition = ${b.condition} where id = ${u.id}`;
+    await event(tx, ctx, u.id, { kind: "condition", from_condition: u.condition, to_condition: b.condition, reason: b.reason.trim(), photo });
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "condition",
+      objectType: "unit",
+      objectId: u.id,
+      before: { condition: u.condition },
+      after: { condition: b.condition, reason: b.reason.trim() }
+    });
+    return { id: u.id, condition: b.condition };
+  });
+}
+async function updateUnit(sql, ctx, ref, b) {
+  requireRole(ctx, "storekeeper");
+  return inTx(sql, async (tx) => {
+    const u0 = await findUnit(tx, ctx.tenantId, ref);
+    if (!u0 || u0.condition === "voided")
+      throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+    const [u] = await tx`select * from wh.units where id = ${u0.id} for update`;
+    const set = {};
+    if (b?.serial_no !== undefined) {
+      const s = b.serial_no === null || b.serial_no === "" ? null : String(b.serial_no).trim().slice(0, 100);
+      if (s) {
+        const [d] = await tx`select inv_no from wh.units where tenant_id = ${ctx.tenantId} and item_id = ${u.item_id} and serial_no = ${s}
+                 and id <> ${u.id} and condition <> 'voided'`;
+        if (d)
+          throw new HttpError(409, "duplicate_unit", `\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 ${s} \u0443\u0436\u0435 \u0435\u0441\u0442\u044C \u0443 ${d.inv_no}`);
+      }
+      set.serial_no = s;
+    }
+    if (b?.note !== undefined)
+      set.note = b.note === null ? null : String(b.note).slice(0, 1000);
+    if (b?.warranty_until !== undefined) {
+      if (b.warranty_until !== null && !/^\d{4}-\d{2}-\d{2}$/.test(b.warranty_until))
+        throw new HttpError(400, "bad_date", "\u0413\u0430\u0440\u0430\u043D\u0442\u0438\u044F \u0434\u043E: \u0413\u0413\u0413\u0413-\u041C\u041C-\u0414\u0414");
+      set.warranty_until = b.warranty_until;
+    }
+    if (b?.photo !== undefined)
+      set.photo = checkPhoto(b.photo);
+    if (b?.attrs !== undefined) {
+      if (typeof b.attrs !== "object" || b.attrs === null || Array.isArray(b.attrs) || JSON.stringify(b.attrs).length > 4000 || !Object.values(b.attrs).every((v) => typeof v === "string" || typeof v === "number"))
+        throw new HttpError(400, "bad_attrs", "\u0425\u0430\u0440\u0430\u043A\u0442\u0435\u0440\u0438\u0441\u0442\u0438\u043A\u0438: \u043F\u0430\u0440\u044B \xAB\u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u2014 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0435\xBB");
+      set.attrs = b.attrs;
+    }
+    if (!Object.keys(set).length)
+      return { id: u.id };
+    await tx`update wh.units set
+      serial_no = ${"serial_no" in set ? set.serial_no : u.serial_no},
+      note = ${"note" in set ? set.note : u.note},
+      warranty_until = ${"warranty_until" in set ? set.warranty_until : u.warranty_until},
+      photo = ${"photo" in set ? set.photo : u.photo},
+      attrs = ${JSON.stringify("attrs" in set ? set.attrs : typeof u.attrs === "string" ? JSON.parse(u.attrs) : u.attrs)}::text::jsonb
+      where id = ${u.id}`;
+    const fields = Object.keys(set).map((k) => ({ serial_no: "\u0441\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440", note: "\u0437\u0430\u043C\u0435\u0442\u043A\u0430", warranty_until: "\u0433\u0430\u0440\u0430\u043D\u0442\u0438\u044F", photo: "\u0444\u043E\u0442\u043E", attrs: "\u0445\u0430\u0440\u0430\u043A\u0442\u0435\u0440\u0438\u0441\u0442\u0438\u043A\u0438" })[k]);
+    await event(tx, ctx, u.id, { kind: "edited", reason: "\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u043E: " + fields.join(", ") });
+    return { id: u.id };
+  });
+}
+async function unitSummary(sql, itemId) {
+  const rows = await sql`select w.name as warehouse, u.condition, count(*)::int as n from wh.units u left join wh.warehouses w on w.id = u.warehouse_id
+    where u.item_id = ${itemId} and u.condition = any(${ACTIVE}) group by 1, 2 order by 1, 2`;
+  return rows;
+}
+async function writeOffUnit(sql, ctx, ref, b) {
+  requireRole(ctx, "manager");
+  const docs = await Promise.resolve().then(() => (init_docs(), {}));
+  return inTx(sql, async (tx) => {
+    const u = await findUnit(tx, ctx.tenantId, ref);
+    if (!u || u.condition === "voided")
+      throw new HttpError(404, "not_found", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+    if (!ACTIVE.includes(u.condition))
+      throw new HttpError(409, "unit_gone", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u0443\u0436\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0430 \u0438\u043B\u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430");
+    if (!u.warehouse_id)
+      throw new HttpError(409, "unit_elsewhere", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u043D\u0435 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435");
+    const [w] = await tx`select kind from wh.warehouses where id = ${u.warehouse_id}`;
+    if (w.kind === "transit")
+      throw new HttpError(409, "unit_elsewhere", "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 \u0432 \u043F\u0443\u0442\u0438; \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043F\u0440\u0438\u043C\u0438\u0442\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435");
+    const d = await createDraft(tx, ctx, {
+      type: "write_off",
+      warehouse_from: u.warehouse_id,
+      reason: b?.reason,
+      order_ref: typeof b?.note === "string" ? b.note.slice(0, 100) : undefined,
+      lines: [{ item: u.item_id, qty: 1, units: [u.id] }]
+    });
+    await postDoc(tx, ctx, d.id);
+    return { id: u.id, doc_id: d.id, doc_number: d.number, condition: "written_off" };
+  });
+}
+var isUuid2 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s), ACTIVE, GONE, IN_TYPES, OUT_TYPES, PHOTO;
+var init_units = __esm(() => {
+  init_db();
+  init_auth();
+  init_qty();
+  ACTIVE = ["new", "used", "needs_repair", "in_repair", "broken"];
+  GONE = ["written_off", "returned", "voided"];
+  IN_TYPES = ["receipt", "opening", "surplus"];
+  OUT_TYPES = ["write_off", "return_to_supplier", "transfer"];
+  PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+});
+
+// src/wh/docs.ts
+async function resolveItem(tx, tenantId, ref) {
+  const rows = isUuid3(ref) ? await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and id = ${ref}` : await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and code = ${ref}`;
+  return rows[0];
+}
+async function getWarehouse(tx, tenantId, id) {
+  if (!isUuid3(id))
+    return;
+  const [w] = await tx`select id, company_id, kind from wh.warehouses where tenant_id = ${tenantId} and id = ${id}`;
+  return w;
+}
+async function transitWarehouse(tx, tenantId, companyId) {
+  await tx`insert into wh.warehouses (tenant_id, company_id, name, kind)
+           values (${tenantId}, ${companyId}, '\u0412 \u043F\u0443\u0442\u0438', 'transit')
+           on conflict do nothing`;
+  const [w] = await tx`select id from wh.warehouses where tenant_id = ${tenantId} and company_id = ${companyId} and kind = 'transit'`;
+  return w.id;
+}
+async function createDraft(sql, ctx, body) {
+  requireRole(ctx, "storekeeper");
+  if (!MANUAL_TYPES.includes(body?.type))
+    throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
+  if (!Array.isArray(body.lines) || body.lines.length === 0)
+    throw new HttpError(400, "no_lines", "\u0412 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0435 \u043D\u0435\u0442 \u0441\u0442\u0440\u043E\u043A");
+  const t = body.type;
+  const needFrom = ["write_off", "transfer", "return_to_supplier"].includes(t);
+  const needTo = ["receipt", "transfer", "surplus", "opening"].includes(t);
+  return inTx(sql, async (tx) => {
+    const from = needFrom ? await getWarehouse(tx, ctx.tenantId, body.warehouse_from) : undefined;
+    const to = needTo ? await getWarehouse(tx, ctx.tenantId, body.warehouse_to) : undefined;
+    if (needFrom && !from)
+      throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u044C");
+    if (needTo && !to)
+      throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434-\u043F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u044C");
+    if (from?.kind === "transit" || to?.kind === "transit")
+      throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \xAB\u0412 \u043F\u0443\u0442\u0438\xBB \u0441\u043B\u0443\u0436\u0435\u0431\u043D\u044B\u0439");
+    if (t === "transfer" && from.id === to.id)
+      throw new HttpError(400, "same_warehouse", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0432 \u0442\u043E\u0442 \u0436\u0435 \u0441\u043A\u043B\u0430\u0434");
+    if (t === "transfer" && from.company_id !== to.company_id)
+      throw new HttpError(400, "cross_company", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u043C\u0435\u0436\u0434\u0443 \u044E\u0440\u043B\u0438\u0446\u0430\u043C\u0438 \u043E\u0444\u043E\u0440\u043C\u043B\u044F\u0435\u0442\u0441\u044F \u0432\u043D\u0443\u0442\u0440\u0435\u043D\u043D\u0435\u0439 \u043F\u0440\u043E\u0434\u0430\u0436\u0435\u0439 (\u044D\u0442\u0430\u043F 3)");
+    let partnerId = null;
+    if (t === "receipt" || t === "return_to_supplier") {
+      if (!isUuid3(body.partner_id))
+        throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A");
+      const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${body.partner_id}`;
+      if (!p)
+        throw new HttpError(400, "no_partner", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+      partnerId = p.id;
+    }
+    let reasonId = null;
+    if (t === "write_off") {
+      if (!body.reason)
+        throw new HttpError(400, "no_reason", "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u0431\u0435\u0437 \u043F\u0440\u0438\u0447\u0438\u043D\u044B \u043D\u0435 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442\u0441\u044F");
+      const [r] = await tx`select id from wh.reasons where tenant_id = ${ctx.tenantId} and code = ${body.reason}`;
+      if (!r)
+        throw new HttpError(400, "no_reason", "\u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+      reasonId = r.id;
+    }
+    const companyId = (from ?? to).company_id;
+    const [doc] = await tx`
+      insert into wh.docs (tenant_id, company_id, business_unit_id, type, doc_date, warehouse_from, warehouse_to,
+                           partner_id, reason_id, order_ref, created_by)
+      values (${ctx.tenantId}, ${companyId}, ${body.business_unit_id ?? null}, ${t},
+              ${body.doc_date ? new Date(body.doc_date) : new Date}, ${from?.id ?? null}, ${to?.id ?? null},
+              ${partnerId}, ${reasonId}, ${body.order_ref ?? null}, ${ctx.userId})
+      returning id, number`;
+    let n = 0;
+    for (const l of body.lines) {
+      const item = await resolveItem(tx, ctx.tenantId, l.item);
+      if (!item)
+        throw new HttpError(400, "unknown_item", `\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D: ${l.item}`);
+      const qty = toMilli(l.qty);
+      if (qty <= 0)
+        throw new HttpError(400, "bad_quantity", "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0434\u043E\u043B\u0436\u043D\u043E \u0431\u044B\u0442\u044C \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+      let factor = 1000;
+      if (l.pack_id) {
+        const [p] = await tx`select factor from core.item_packs where tenant_id = ${ctx.tenantId} and id = ${l.pack_id} and item_id = ${item.id}`;
+        if (!p)
+          throw new HttpError(400, "bad_pack", "\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
+        factor = toMilli(p.factor);
+      }
+      const qtyBase = mulMilli(qty, factor);
+      if (qtyBase <= 0)
+        throw new HttpError(400, "bad_quantity", "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0432 \u0431\u0430\u0437\u043E\u0432\u043E\u0439 \u0435\u0434\u0438\u043D\u0438\u0446\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 0,001");
+      if (l.price !== undefined && (!Number.isInteger(l.price) || l.price < 0))
+        throw new HttpError(400, "bad_price", "\u0426\u0435\u043D\u0430 \u2014 \u0446\u0435\u043B\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u0433\u044F\u043F\u0438\u043A\u043E\u0432, \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+      if (t === "receipt" && l.price === undefined)
+        throw new HttpError(400, "no_price", "\u0412 \u043F\u0440\u0438\u0451\u043C\u043A\u0435 \u043D\u0443\u0436\u043D\u0430 \u0446\u0435\u043D\u0430 \u0437\u0430\u043A\u0443\u043F\u043A\u0438");
+      const unitSpec = await checkDraftUnits(tx, ctx, t, item, fromMilli(qtyBase), from?.id ?? null, l.units);
+      await tx`insert into wh.doc_lines (doc_id, tenant_id, line_no, item_id, pack_id, qty, qty_base, price, lot_no, expires_at, units)
+               values (${doc.id}, ${ctx.tenantId}, ${++n}, ${item.id}, ${l.pack_id ?? null}, ${fromMilli(qty)},
+                       ${fromMilli(qtyBase)}, ${l.price ?? null}, ${l.lot_no ?? null}, ${l.expires_at ?? null},
+                       ${unitSpec === null ? null : JSON.stringify(unitSpec)}::text::jsonb)`;
+    }
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "create",
+      objectType: "doc",
+      objectId: doc.id,
+      after: body
+    });
+    return { id: doc.id, number: Number(doc.number), status: "draft" };
+  });
+}
+async function lockDoc(tx, tenantId, id) {
+  if (!isUuid3(id))
+    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const [d] = await tx`select * from wh.docs where tenant_id = ${tenantId} and id = ${id} for update`;
+  if (!d)
+    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  return d;
+}
+async function checkPeriod(tx, ctx, companyId, date) {
+  const [c] = await tx`select closed_until from core.companies where id = ${companyId}`;
+  if (c?.closed_until && new Date(c.closed_until) >= date && ctx.role !== "owner")
+    throw new HttpError(409, "period_closed", "\u041F\u0435\u0440\u0438\u043E\u0434 \u0437\u0430\u043A\u0440\u044B\u0442: \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0437\u0430\u0434\u043D\u0438\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u0435\u0446");
+}
+async function postDoc(sql, ctx, id) {
+  requireRole(ctx, "storekeeper");
+  return inTx(sql, async (tx) => {
+    const d = await lockDoc(tx, ctx.tenantId, id);
+    if (!MANUAL_TYPES.includes(d.type))
+      throw new HttpError(409, "wrong_type", "\u042D\u0442\u043E\u0442 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442\u0441\u044F \u0441\u0432\u043E\u0438\u043C \u043C\u0435\u0442\u043E\u0434\u043E\u043C");
+    if (d.status === "posted")
+      return { id, status: "posted", already: true };
+    if (d.status !== "draft")
+      throw new HttpError(409, "bad_status", `\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0432 \u0441\u0442\u0430\u0442\u0443\u0441\u0435 ${d.status}`);
+    if (d.type === "write_off")
+      requireRole(ctx, "manager");
+    await checkPeriod(tx, ctx, d.company_id, new Date(d.doc_date));
+    const lines = await tx`select * from wh.doc_lines where doc_id = ${id} order by line_no`;
+    const reqs = [];
+    for (const l of lines) {
+      const q = toMilli(l.qty_base);
+      const lineCost = l.price === null ? undefined : mulDiv(Number(l.price), toMilli(l.qty), 1000);
+      switch (d.type) {
+        case "receipt": {
+          const [b] = await tx`insert into wh.batches (tenant_id, item_id, partner_id, lot_no, received_at, expires_at, unit_cost)
+            values (${ctx.tenantId}, ${l.item_id}, ${d.partner_id}, ${l.lot_no}, ${d.doc_date}, ${l.expires_at},
+                    ${(lineCost / (q / 1000)).toFixed(4)}) returning id`;
+          reqs.push({ warehouseId: d.warehouse_to, itemId: l.item_id, qty: q, cost: lineCost, batch: b.id, lineId: l.id });
+          break;
+        }
+        case "opening":
+        case "surplus":
+          reqs.push({ warehouseId: d.warehouse_to, itemId: l.item_id, qty: q, cost: lineCost, batch: null, lineId: l.id });
+          break;
+        case "write_off":
+          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: "auto", lineId: l.id });
+          break;
+        case "return_to_supplier": {
+          const [r] = await tx`
+            select coalesce(sum(case when d2.type = 'receipt' then l2.qty_base else -l2.qty_base end), 0) as avail
+            from wh.doc_lines l2 join wh.docs d2 on d2.id = l2.doc_id
+            where d2.tenant_id = ${ctx.tenantId} and d2.partner_id = ${d.partner_id} and l2.item_id = ${l.item_id}
+              and d2.status = 'posted' and d2.type in ('receipt','return_to_supplier')`;
+          if (q > toMilli(r.avail))
+            throw new HttpError(409, "return_exceeds_receipt", "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u043F\u0440\u0438\u043D\u044F\u0442\u043E \u043E\u0442 \u044D\u0442\u043E\u0433\u043E \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430");
+          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: `partner:${d.partner_id}`, costFromBatch: true, lineId: l.id });
+          break;
+        }
+        case "transfer":
+          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: "auto", lineId: l.id });
+          break;
+      }
+    }
+    let transit = null;
+    if (d.type === "transfer") {
+      transit = await transitWarehouse(tx, ctx.tenantId, d.company_id);
+      await lockBalances(tx, ctx.tenantId, reqs.flatMap((r) => [[r.warehouseId, r.itemId], [transit, r.itemId]]));
+    }
+    const res = await applyMoves(tx, ctx.tenantId, id, d.doc_date, reqs);
+    if (transit) {
+      await applyMoves(tx, ctx.tenantId, id, d.doc_date, res.moves.map((m) => ({
+        warehouseId: transit,
+        itemId: m.itemId,
+        qty: -m.qty,
+        cost: -m.cost,
+        batch: m.batchId,
+        lineId: m.lineId
+      })));
+    }
+    await onPost(tx, ctx, d);
+    await tx`update wh.docs set status = 'posted', posted_at = now() where id = ${id}`;
+    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "post", objectType: "doc", objectId: id });
+    await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: id, type: d.type });
+    return { id, status: "posted" };
+  });
+}
+async function cancelDoc(sql, ctx, id) {
+  requireRole(ctx, "manager");
+  return sql.begin(async (tx) => {
+    const d = await lockDoc(tx, ctx.tenantId, id);
+    if (d.status === "cancelled")
+      return { id, status: "cancelled", already: true };
+    if (d.type === "count_adjust")
+      throw new HttpError(409, "wrong_type", "\u0418\u0442\u043E\u0433 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438 \u043D\u0435 \u043E\u0442\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F; \u043F\u0440\u043E\u0432\u0435\u0434\u0438\u0442\u0435 \u043D\u043E\u0432\u0443\u044E \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044E");
+    if (d.type === "transfer") {
+      const [rcv] = await tx`select 1 from wh.docs where base_doc_id = ${id} and type = 'transfer_receive' and status = 'posted'`;
+      if (rcv)
+        throw new HttpError(409, "already_received", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0443\u0436\u0435 \u043F\u0440\u0438\u043D\u044F\u0442\u043E, \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0435\u043B\u044C\u0437\u044F");
+    }
+    if (d.type === "sale") {
+      const [ret] = await tx`select 1 from wh.docs where base_doc_id = ${id} and type = 'sale_return' and status = 'posted'`;
+      if (ret)
+        throw new HttpError(409, "has_returns", "\u041F\u043E \u0447\u0435\u043A\u0443 \u0435\u0441\u0442\u044C \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u044B, \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u0435 \u0438\u0445");
+    }
+    if (d.status === "posted") {
+      await checkPeriod(tx, ctx, d.company_id, new Date(d.doc_date));
+      await onCancel(tx, ctx, d);
+      await reverseDoc(tx, ctx.tenantId, id, d.doc_date);
+    }
+    await tx`update wh.docs set status = 'cancelled', cancelled_at = now() where id = ${id}`;
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "cancel",
+      objectType: "doc",
+      objectId: id,
+      before: { status: d.status }
+    });
+    await emit(tx, ctx.tenantId, "wh.doc.cancelled", { doc_id: id, type: d.type });
+    return { id, status: "cancelled" };
+  });
+}
+async function receiveTransfer(sql, ctx, id, received) {
+  requireRole(ctx, "cashier");
+  return sql.begin(async (tx) => {
+    const d = await lockDoc(tx, ctx.tenantId, id);
+    if (d.type !== "transfer")
+      throw new HttpError(409, "wrong_type", "\u042D\u0442\u043E \u043D\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435");
+    if (d.status !== "posted")
+      throw new HttpError(409, "bad_status", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u043D\u0435 \u043F\u0440\u043E\u0432\u0435\u0434\u0435\u043D\u043E \u0438\u043B\u0438 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E");
+    const [prev] = await tx`select id from wh.docs where base_doc_id = ${id} and type = 'transfer_receive' and status = 'posted'`;
+    if (prev)
+      return { id: prev.id, already: true };
+    const transit = await transitWarehouse(tx, ctx.tenantId, d.company_id);
+    const got = new Map;
+    for (const r of received ?? []) {
+      const item = await resolveItem(tx, ctx.tenantId, r.item);
+      if (!item)
+        throw new HttpError(400, "unknown_item", `\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D: ${r.item}`);
+      const q = toMilli(r.qty);
+      if (q < 0)
+        throw new HttpError(400, "bad_quantity", "\u041E\u0442\u0440\u0438\u0446\u0430\u0442\u0435\u043B\u044C\u043D\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E");
+      got.set(item.id, (got.get(item.id) ?? 0) + q);
+    }
+    const inTransit = await tx`select item_id, batch_id, qty, cost, line_id from wh.moves
+                               where doc_id = ${id} and warehouse_id = ${transit} and qty > 0 and reverses is null order by id`;
+    const sent = new Map;
+    for (const m of inTransit)
+      sent.set(m.item_id, (sent.get(m.item_id) ?? 0) + toMilli(m.qty));
+    for (const [item, q] of got) {
+      if (!sent.has(item))
+        throw new HttpError(400, "not_in_transfer", "\u042D\u0442\u043E\u0433\u043E \u0442\u043E\u0432\u0430\u0440\u0430 \u043D\u0435\u0442 \u0432 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0438");
+      if (q > sent.get(item))
+        throw new HttpError(409, "received_more", "\u041F\u0440\u0438\u043D\u044F\u0442\u043E \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043E");
+    }
+    const [rd] = await tx`insert into wh.docs (tenant_id, company_id, type, doc_date, status, warehouse_from, warehouse_to,
+                                                base_doc_id, created_by, posted_at)
+                          values (${ctx.tenantId}, ${d.company_id}, 'transfer_receive', now(), 'posted', ${transit},
+                                  ${d.warehouse_to}, ${id}, ${ctx.userId}, now()) returning id, doc_date`;
+    const reqs = [];
+    const left = new Map(got);
+    let shortage = 0;
+    for (const m of inTransit) {
+      const q = toMilli(m.qty), c = Number(m.cost);
+      const take = Math.min(q, left.get(m.item_id) ?? 0);
+      left.set(m.item_id, (left.get(m.item_id) ?? 0) - take);
+      const takeCost = mulDiv(c, take, q);
+      if (take > 0) {
+        reqs.push({ warehouseId: transit, itemId: m.item_id, qty: -take, cost: takeCost, batch: m.batch_id });
+        reqs.push({ warehouseId: d.warehouse_to, itemId: m.item_id, qty: take, cost: takeCost, batch: m.batch_id });
+      }
+      if (q - take > 0) {
+        reqs.push({ warehouseId: transit, itemId: m.item_id, qty: -(q - take), cost: c - takeCost, batch: m.batch_id });
+        shortage += c - takeCost;
+      }
+    }
+    await applyMoves(tx, ctx.tenantId, rd.id, rd.doc_date, reqs);
+    await onTransferReceive(tx, ctx, d, rd.id, got, sent);
+    await audit(tx, {
+      tenantId: ctx.tenantId,
+      userId: ctx.userId,
+      module: "wh",
+      action: "receive",
+      objectType: "doc",
+      objectId: rd.id,
+      after: { transfer_id: id, shortage_cost: shortage }
+    });
+    await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: rd.id, type: "transfer_receive", shortage_cost: shortage });
+    return { id: rd.id, shortage_cost: shortage };
+  });
+}
+var MANUAL_TYPES, isUuid3 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var init_docs = __esm(() => {
+  init_db();
+  init_auth();
+  init_qty();
+  init_ledger();
+  init_units();
+  MANUAL_TYPES = ["receipt", "write_off", "transfer", "return_to_supplier", "surplus", "opening"];
+});
+
+// src/server.ts
+init_db();
+
+// src/migrate.ts
+init_db();
 
 // migrations/001_core.sql
 var _001_core_default = `-- \u042F\u0434\u0440\u043E QR ERP: \u043E\u0431\u0449\u0438\u0435 \u0441\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438 \u0434\u043B\u044F \u0432\u0441\u0435\u0445 \u043C\u043E\u0434\u0443\u043B\u0435\u0439.
@@ -424,12 +1414,66 @@ create table core.payments (
 create index on core.payments (tenant_id, partner_id);
 `;
 
+// migrations/005_units.sql
+var _005_units_default = `-- \u0423\u0447\u0451\u0442 \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C: \u0443 \u043A\u0430\u0436\u0434\u043E\u0439 \u0435\u0434\u0438\u043D\u0438\u0446\u044B \u0442\u0435\u0445\u043D\u0438\u043A\u0438, \u043C\u0435\u0431\u0435\u043B\u0438, \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442\u0430 \u0441\u0432\u043E\u0439 \u043D\u043E\u043C\u0435\u0440, \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u044F
+alter table core.items add column track_units boolean not null default false;
+alter table wh.doc_lines add column units jsonb;
+
+create table core.counters (
+  tenant_id uuid not null,
+  key text not null,
+  value bigint not null,
+  primary key (tenant_id, key)
+);
+
+create table wh.units (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  item_id uuid not null references core.items(id),
+  inv_no text not null,
+  serial_no text,
+  condition text not null default 'new'
+    check (condition in ('new','used','needs_repair','in_repair','broken','written_off','returned','voided')),
+  warehouse_id uuid references wh.warehouses(id),
+  cost bigint check (cost >= 0),
+  photo text check (photo is null or (length(photo) <= 400000 and photo ~ '^data:image/(jpeg|png|webp);base64,')),
+  note text,
+  warranty_until date,
+  attrs jsonb not null default '{}',
+  created_doc_id uuid references wh.docs(id),
+  created_at timestamptz not null default now(),
+  unique (tenant_id, inv_no)
+);
+create unique index units_serial on wh.units (tenant_id, item_id, serial_no) where serial_no is not null and condition <> 'voided';
+create index on wh.units (tenant_id, item_id, warehouse_id);
+
+create table wh.unit_events (
+  id bigserial primary key,
+  tenant_id uuid not null,
+  unit_id uuid not null references wh.units(id),
+  at timestamptz not null default clock_timestamp(),
+  kind text not null check (kind in ('created','moved','condition','written_off','returned','cancelled','edited')),
+  doc_id uuid references wh.docs(id),
+  from_condition text,
+  to_condition text,
+  from_warehouse uuid,
+  to_warehouse uuid,
+  reason text,
+  photo text,
+  user_id uuid
+);
+create index on wh.unit_events (unit_id, id);
+create index on wh.unit_events (doc_id) where doc_id is not null;
+create trigger unit_events_append_only before update or delete on wh.unit_events for each row execute function core.forbid_change();
+`;
+
 // src/migrate.ts
 var MIGRATIONS = [
   ["001_core.sql", _001_core_default],
   ["002_wh.sql", _002_wh_default],
   ["003_reports.sql", _003_reports_default],
-  ["004_purchasing.sql", _004_purchasing_default]
+  ["004_purchasing.sql", _004_purchasing_default],
+  ["005_units.sql", _005_units_default]
 ];
 async function migrate(sql) {
   await sql.unsafe(`create table if not exists public.schema_migrations (name text primary key, applied_at timestamptz not null default now())`);
@@ -445,103 +1489,13 @@ async function migrate(sql) {
 }
 if (false) {}
 
-// src/qty.ts
-function toMilli(v) {
-  const s = typeof v === "number" ? v.toFixed(3) : v.trim();
-  if (!/^-?\d+(\.\d+)?$/.test(s))
-    throw new HttpError(400, "bad_quantity", `\u041D\u0435\u0432\u0435\u0440\u043D\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E: ${v}`);
-  const neg = s.startsWith("-");
-  const [i, f = ""] = (neg ? s.slice(1) : s).split(".");
-  if (f.length > 3 && /[1-9]/.test(f.slice(3)))
-    throw new HttpError(400, "bad_quantity", `\u0411\u043E\u043B\u044C\u0448\u0435 \u0442\u0440\u0451\u0445 \u0437\u043D\u0430\u043A\u043E\u0432 \u043F\u043E\u0441\u043B\u0435 \u0437\u0430\u043F\u044F\u0442\u043E\u0439: ${v}`);
-  const m = Number(i) * 1000 + Number((f + "000").slice(0, 3));
-  if (!Number.isSafeInteger(m))
-    throw new HttpError(400, "bad_quantity", `\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E: ${v}`);
-  return neg ? -m : m;
-}
-function fromMilli(m) {
-  const neg = m < 0;
-  const a = Math.abs(m);
-  return `${neg ? "-" : ""}${Math.floor(a / 1000)}.${String(a % 1000).padStart(3, "0")}`;
-}
-function mulMilli(a, b) {
-  const p = BigInt(a) * BigInt(b);
-  const q = p / 1000n;
-  const r = p % 1000n;
-  const adj = (r < 0n ? -r : r) * 2n >= 1000n ? p < 0n ? -1n : 1n : 0n;
-  return Number(q + adj);
-}
-function mulDiv(a, num, den) {
-  if (den === 0)
-    throw new Error("division by zero");
-  const p = BigInt(a) * BigInt(num);
-  const d = BigInt(den);
-  let q = p / d;
-  const r = p % d;
-  const twice = (r < 0n ? -r : r) * 2n;
-  const dd = d < 0n ? -d : d;
-  if (twice >= dd)
-    q += p < 0n !== d < 0n ? -1n : 1n;
-  return Number(q);
-}
-
-class HttpError extends Error {
-  status;
-  code;
-  constructor(status, code, message) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-// src/core/auth.ts
-async function hashToken(token) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return Buffer.from(buf).toString("hex");
-}
-async function authenticate(sql, header) {
-  const m = header?.match(/^Bearer\s+(\S+)$/);
-  if (!m)
-    throw new HttpError(401, "unauthorized", "\u041D\u0443\u0436\u0435\u043D \u0442\u043E\u043A\u0435\u043D");
-  const rows = await sql`
-    select t.tenant_id, u.id as user_id, u.role
-    from core.api_tokens t join core.users u on u.id = t.user_id and u.tenant_id = t.tenant_id
-    where t.token_hash = ${await hashToken(m[1])}`;
-  if (!rows.length)
-    throw new HttpError(401, "unauthorized", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D");
-  return { tenantId: rows[0].tenant_id, userId: rows[0].user_id, role: rows[0].role };
-}
-var rank = { device: 0, cashier: 1, storekeeper: 2, manager: 3, owner: 4 };
-function requireRole(ctx, min) {
-  if (rank[ctx.role] < rank[min])
-    throw new HttpError(403, "forbidden", "\u041D\u0435\u0434\u043E\u0441\u0442\u0430\u0442\u043E\u0447\u043D\u043E \u043F\u0440\u0430\u0432");
-}
-function canSeeCost(ctx) {
-  return rank[ctx.role] >= rank.storekeeper;
-}
-
-// src/core/events.ts
-async function emit(tx, tenantId, event, payload) {
-  const [row] = await tx`
-    insert into core.outbox (tenant_id, module, event, payload)
-    values (${tenantId}, ${event.split(".")[0]}, ${event}, ${JSON.stringify(payload)}::text::jsonb)
-    returning id`;
-  await tx`
-    insert into core.outbox_deliveries (outbox_id, webhook_id)
-    select ${row.id}, w.id from core.webhooks w
-    where w.tenant_id = ${tenantId} and ${event} = any(w.events)`;
-  return row.id;
-}
-async function audit(tx, a) {
-  await tx`
-    insert into core.audit_log (tenant_id, module, user_id, action, object_type, object_id, before, after)
-    values (${a.tenantId}, ${a.module}, ${a.userId ?? null}, ${a.action}, ${a.objectType}, ${a.objectId ?? null},
-            ${a.before === undefined ? null : JSON.stringify(a.before)}::text::jsonb,
-            ${a.after === undefined ? null : JSON.stringify(a.after)}::text::jsonb)`;
-}
+// src/http.ts
+init_auth();
 
 // src/core/admin.ts
+init_db();
+init_auth();
+init_qty();
 var KINDS = ["goods", "ingredient", "semi", "dish", "service", "consumable", "tare", "kit"];
 var WH_KINDS = ["store", "bar", "kitchen", "central", "van", "employee"];
 var isUuid = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
@@ -653,8 +1607,10 @@ async function createItem(sql, ctx, b) {
   if (!KINDS.includes(b?.kind))
     throw new HttpError(400, "bad_kind", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0432\u0438\u0434 \u0442\u043E\u0432\u0430\u0440\u0430");
   return inTx(sql, async (tx) => {
-    const [i] = await tx`insert into core.items (tenant_id, code, name, kind, base_uom)
-                         values (${ctx.tenantId}, ${str(b.code, "code", 64)}, ${str(b.name, "name")}, ${b.kind}, ${str(b.base_uom, "base_uom", 16)})
+    if (b.track_units && (b.track_batches || b.track_expiry))
+      throw new HttpError(400, "bad_field", "\u0422\u043E\u0432\u0430\u0440 \u0441 \u0443\u0447\u0451\u0442\u043E\u043C \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C \u043D\u0435 \u0432\u0435\u0434\u0451\u0442\u0441\u044F \u043F\u0430\u0440\u0442\u0438\u044F\u043C\u0438 \u0441\u043E \u0441\u0440\u043E\u043A\u043E\u043C \u0433\u043E\u0434\u043D\u043E\u0441\u0442\u0438");
+    const [i] = await tx`insert into core.items (tenant_id, code, name, kind, base_uom, track_units)
+                         values (${ctx.tenantId}, ${str(b.code, "code", 64)}, ${str(b.name, "name")}, ${b.kind}, ${str(b.base_uom, "base_uom", 16)}, ${!!b.track_units})
                          on conflict (tenant_id, code) do nothing returning id`;
     if (!i)
       throw new HttpError(409, "duplicate", "\u0422\u043E\u0432\u0430\u0440 \u0441 \u0442\u0430\u043A\u0438\u043C \u043A\u043E\u0434\u043E\u043C \u0443\u0436\u0435 \u0435\u0441\u0442\u044C");
@@ -731,473 +1687,15 @@ async function createWebhook(sql, ctx, b) {
   return { id: w.id, secret };
 }
 
-// src/wh/ledger.ts
-var UNIT_SCALE = 1e4;
-var key = (w, i) => `${w}|${i}`;
-async function lockBalances(tx, tenantId, pairs) {
-  const uniq = [...new Map(pairs.map((p) => [key(p[0], p[1]), p])).values()].sort((a, b) => a[0] + a[1] < b[0] + b[1] ? -1 : 1);
-  const out = new Map;
-  for (const [w, i] of uniq) {
-    await tx`insert into wh.balances (tenant_id, warehouse_id, item_id) values (${tenantId}, ${w}, ${i})
-             on conflict (warehouse_id, item_id) do nothing`;
-    const [b] = await tx`select qty, cost, last_unit_cost from wh.balances
-                         where warehouse_id = ${w} and item_id = ${i} for update`;
-    out.set(key(w, i), {
-      qty: toMilli(b.qty),
-      cost: Number(b.cost),
-      last: b.last_unit_cost === null ? null : Math.round(Number(b.last_unit_cost) * UNIT_SCALE)
-    });
-  }
-  return out;
-}
-function avgCostFor(b, q) {
-  if (b.qty > 0 && b.cost >= 0) {
-    if (q <= b.qty)
-      return mulDiv(b.cost, q, b.qty);
-    return b.cost + mulDiv(b.cost, q - b.qty, b.qty);
-  }
-  return b.last === null ? 0 : mulDiv(b.last, q, UNIT_SCALE * 1000);
-}
-function applyToBalance(b, dq, explicitCost, exactDelta) {
-  const { qty: oldQty, cost: oldCost } = b;
-  const newQty = oldQty + dq;
-  let newCost;
-  if (exactDelta !== undefined) {
-    newCost = oldCost + exactDelta;
-  } else if (dq > 0) {
-    const inCost = explicitCost ?? avgCostFor(b, dq);
-    if (oldQty < 0 && newQty > 0)
-      newCost = mulDiv(inCost, newQty, dq);
-    else
-      newCost = oldCost + inCost;
-    if (dq > 0 && inCost >= 0)
-      b.last = mulDiv(inCost, UNIT_SCALE * 1000, dq);
-  } else {
-    const outCost = explicitCost ?? avgCostFor(b, -dq);
-    newCost = oldCost - outCost;
-  }
-  if (newQty === 0)
-    newCost = 0;
-  if (newQty > 0 && newCost < 0)
-    newCost = 0;
-  if (newQty > 0)
-    b.last = mulDiv(newCost, UNIT_SCALE * 1000, newQty);
-  b.qty = newQty;
-  b.cost = newCost;
-  return newCost - oldCost;
-}
-async function allocateBatches(tx, warehouseId, itemId, q, partnerId) {
-  const rows = partnerId ? await tx`select s.batch_id, s.qty, b.unit_cost from wh.batch_stock s join wh.batches b on b.id = s.batch_id
-               where s.warehouse_id = ${warehouseId} and s.item_id = ${itemId} and s.qty > 0 and b.partner_id = ${partnerId}
-               order by b.expires_at nulls last, b.received_at, b.id` : await tx`select s.batch_id, s.qty, b.unit_cost from wh.batch_stock s join wh.batches b on b.id = s.batch_id
-               where s.warehouse_id = ${warehouseId} and s.item_id = ${itemId} and s.qty > 0
-               order by b.expires_at nulls last, b.received_at, b.id`;
-  const parts = [];
-  let left = q;
-  for (const r of rows) {
-    if (left <= 0)
-      break;
-    const take = Math.min(left, toMilli(r.qty));
-    parts.push({
-      batchId: r.batch_id,
-      qty: take,
-      unitCost: r.unit_cost == null ? undefined : Math.round(Number(r.unit_cost) * UNIT_SCALE)
-    });
-    left -= take;
-  }
-  if (left > 0)
-    parts.push({ batchId: null, qty: left });
-  return parts;
-}
-async function applyMoves(tx, tenantId, docId, movedAt, reqs) {
-  const bals = await lockBalances(tx, tenantId, reqs.map((r) => [r.warehouseId, r.itemId]));
-  const before = new Map([...bals].map(([k, b]) => [k, b.qty]));
-  const moves = [];
-  for (const r of reqs) {
-    if (r.qty === 0)
-      continue;
-    const b = bals.get(key(r.warehouseId, r.itemId));
-    let parts;
-    if (r.qty < 0 && (r.batch === "auto" || r.batch?.startsWith("partner:"))) {
-      const partner = r.batch.startsWith("partner:") ? r.batch.slice(8) : null;
-      parts = (await allocateBatches(tx, r.warehouseId, r.itemId, -r.qty, partner)).map((p) => ({ ...p, qty: -p.qty }));
-    } else {
-      parts = [{ batchId: r.batch && r.batch !== "auto" ? r.batch : null, qty: r.qty }];
-    }
-    const total = r.exactCostDelta ?? r.cost;
-    let costLeft = total;
-    for (let pi = 0;pi < parts.length; pi++) {
-      const p = parts[pi];
-      let partCost;
-      if (r.costFromBatch && p.unitCost !== undefined && total === undefined) {
-        partCost = mulDiv(p.unitCost, Math.abs(p.qty), UNIT_SCALE * 1000);
-      } else if (total !== undefined) {
-        partCost = pi === parts.length - 1 ? costLeft : mulDiv(total, Math.abs(p.qty), Math.abs(r.qty));
-        costLeft -= partCost;
-      }
-      const delta = r.exactCostDelta !== undefined ? applyToBalance(b, p.qty, undefined, partCost) : applyToBalance(b, p.qty, partCost);
-      if (p.batchId) {
-        await tx`insert into wh.batch_stock (tenant_id, warehouse_id, batch_id, item_id, qty)
-                 values (${tenantId}, ${r.warehouseId}, ${p.batchId}, ${r.itemId}, ${fromMilli(p.qty)})
-                 on conflict (warehouse_id, batch_id) do update set qty = wh.batch_stock.qty + excluded.qty`;
-      }
-      const [m] = await tx`
-        insert into wh.moves (tenant_id, doc_id, line_id, item_id, warehouse_id, batch_id, qty, cost, moved_at, reverses)
-        values (${tenantId}, ${docId}, ${r.lineId ?? null}, ${r.itemId}, ${r.warehouseId}, ${p.batchId},
-                ${fromMilli(p.qty)}, ${delta}, ${movedAt}, ${r.reverses ?? null})
-        returning id`;
-      moves.push({
-        id: String(m.id),
-        warehouseId: r.warehouseId,
-        itemId: r.itemId,
-        batchId: p.batchId,
-        qty: p.qty,
-        cost: delta,
-        lineId: r.lineId ?? null
-      });
-    }
-  }
-  const changed = [];
-  for (const [k, b] of bals) {
-    const [w, i] = k.split("|");
-    await tx`update wh.balances set qty = ${fromMilli(b.qty)}, cost = ${b.cost},
-             last_unit_cost = ${b.last === null ? null : (b.last / UNIT_SCALE).toFixed(4)}
-             where warehouse_id = ${w} and item_id = ${i}`;
-    const was = before.get(k);
-    if (was !== b.qty)
-      changed.push({ warehouseId: w, itemId: i, before: was, after: b.qty });
-  }
-  await emitStockEvents(tx, tenantId, changed);
-  return { moves, changed };
-}
-async function emitStockEvents(tx, tenantId, changed) {
-  for (const c of changed) {
-    const base = { warehouse_id: c.warehouseId, item_id: c.itemId, qty: fromMilli(c.after) };
-    await emit(tx, tenantId, "wh.stock.changed", base);
-    if (c.after < 0 && c.before >= 0)
-      await emit(tx, tenantId, "wh.stock.negative", base);
-    const [rule] = await tx`select min_qty from wh.stock_rules where warehouse_id = ${c.warehouseId} and item_id = ${c.itemId}`;
-    if (rule?.min_qty != null) {
-      const min = toMilli(rule.min_qty);
-      if (c.after < min && c.before >= min)
-        await emit(tx, tenantId, "wh.stock.below_min", { ...base, min_qty: rule.min_qty });
-    }
-  }
-}
-async function reverseDoc(tx, tenantId, docId, movedAt) {
-  const orig = await tx`
-    select m.* from wh.moves m
-    where m.doc_id = ${docId} and m.reverses is null
-      and not exists (select 1 from wh.moves r where r.reverses = m.id)
-    order by m.id`;
-  const reqs = orig.map((m) => ({
-    warehouseId: m.warehouse_id,
-    itemId: m.item_id,
-    qty: -toMilli(m.qty),
-    exactCostDelta: -Number(m.cost),
-    batch: m.batch_id,
-    lineId: m.line_id,
-    reverses: String(m.id)
-  }));
-  return applyMoves(tx, tenantId, docId, movedAt, reqs);
-}
-
-// src/wh/docs.ts
-var MANUAL_TYPES = ["receipt", "write_off", "transfer", "return_to_supplier", "surplus", "opening"];
-var isUuid2 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
-async function resolveItem(tx, tenantId, ref) {
-  const rows = isUuid2(ref) ? await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and id = ${ref}` : await tx`select id, code, kind from core.items where tenant_id = ${tenantId} and code = ${ref}`;
-  return rows[0];
-}
-async function getWarehouse(tx, tenantId, id) {
-  if (!isUuid2(id))
-    return;
-  const [w] = await tx`select id, company_id, kind from wh.warehouses where tenant_id = ${tenantId} and id = ${id}`;
-  return w;
-}
-async function transitWarehouse(tx, tenantId, companyId) {
-  await tx`insert into wh.warehouses (tenant_id, company_id, name, kind)
-           values (${tenantId}, ${companyId}, '\u0412 \u043F\u0443\u0442\u0438', 'transit')
-           on conflict do nothing`;
-  const [w] = await tx`select id from wh.warehouses where tenant_id = ${tenantId} and company_id = ${companyId} and kind = 'transit'`;
-  return w.id;
-}
-async function createDraft(sql, ctx, body) {
-  requireRole(ctx, "storekeeper");
-  if (!MANUAL_TYPES.includes(body?.type))
-    throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
-  if (!Array.isArray(body.lines) || body.lines.length === 0)
-    throw new HttpError(400, "no_lines", "\u0412 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0435 \u043D\u0435\u0442 \u0441\u0442\u0440\u043E\u043A");
-  const t = body.type;
-  const needFrom = ["write_off", "transfer", "return_to_supplier"].includes(t);
-  const needTo = ["receipt", "transfer", "surplus", "opening"].includes(t);
-  return inTx(sql, async (tx) => {
-    const from = needFrom ? await getWarehouse(tx, ctx.tenantId, body.warehouse_from) : undefined;
-    const to = needTo ? await getWarehouse(tx, ctx.tenantId, body.warehouse_to) : undefined;
-    if (needFrom && !from)
-      throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u044C");
-    if (needTo && !to)
-      throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434-\u043F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u044C");
-    if (from?.kind === "transit" || to?.kind === "transit")
-      throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \xAB\u0412 \u043F\u0443\u0442\u0438\xBB \u0441\u043B\u0443\u0436\u0435\u0431\u043D\u044B\u0439");
-    if (t === "transfer" && from.id === to.id)
-      throw new HttpError(400, "same_warehouse", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0432 \u0442\u043E\u0442 \u0436\u0435 \u0441\u043A\u043B\u0430\u0434");
-    if (t === "transfer" && from.company_id !== to.company_id)
-      throw new HttpError(400, "cross_company", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u043C\u0435\u0436\u0434\u0443 \u044E\u0440\u043B\u0438\u0446\u0430\u043C\u0438 \u043E\u0444\u043E\u0440\u043C\u043B\u044F\u0435\u0442\u0441\u044F \u0432\u043D\u0443\u0442\u0440\u0435\u043D\u043D\u0435\u0439 \u043F\u0440\u043E\u0434\u0430\u0436\u0435\u0439 (\u044D\u0442\u0430\u043F 3)");
-    let partnerId = null;
-    if (t === "receipt" || t === "return_to_supplier") {
-      if (!isUuid2(body.partner_id))
-        throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A");
-      const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${body.partner_id}`;
-      if (!p)
-        throw new HttpError(400, "no_partner", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-      partnerId = p.id;
-    }
-    let reasonId = null;
-    if (t === "write_off") {
-      if (!body.reason)
-        throw new HttpError(400, "no_reason", "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u0431\u0435\u0437 \u043F\u0440\u0438\u0447\u0438\u043D\u044B \u043D\u0435 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442\u0441\u044F");
-      const [r] = await tx`select id from wh.reasons where tenant_id = ${ctx.tenantId} and code = ${body.reason}`;
-      if (!r)
-        throw new HttpError(400, "no_reason", "\u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-      reasonId = r.id;
-    }
-    const companyId = (from ?? to).company_id;
-    const [doc] = await tx`
-      insert into wh.docs (tenant_id, company_id, business_unit_id, type, doc_date, warehouse_from, warehouse_to,
-                           partner_id, reason_id, order_ref, created_by)
-      values (${ctx.tenantId}, ${companyId}, ${body.business_unit_id ?? null}, ${t},
-              ${body.doc_date ? new Date(body.doc_date) : new Date}, ${from?.id ?? null}, ${to?.id ?? null},
-              ${partnerId}, ${reasonId}, ${body.order_ref ?? null}, ${ctx.userId})
-      returning id, number`;
-    let n = 0;
-    for (const l of body.lines) {
-      const item = await resolveItem(tx, ctx.tenantId, l.item);
-      if (!item)
-        throw new HttpError(400, "unknown_item", `\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D: ${l.item}`);
-      const qty = toMilli(l.qty);
-      if (qty <= 0)
-        throw new HttpError(400, "bad_quantity", "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0434\u043E\u043B\u0436\u043D\u043E \u0431\u044B\u0442\u044C \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
-      let factor = 1000;
-      if (l.pack_id) {
-        const [p] = await tx`select factor from core.item_packs where tenant_id = ${ctx.tenantId} and id = ${l.pack_id} and item_id = ${item.id}`;
-        if (!p)
-          throw new HttpError(400, "bad_pack", "\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
-        factor = toMilli(p.factor);
-      }
-      const qtyBase = mulMilli(qty, factor);
-      if (qtyBase <= 0)
-        throw new HttpError(400, "bad_quantity", "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0432 \u0431\u0430\u0437\u043E\u0432\u043E\u0439 \u0435\u0434\u0438\u043D\u0438\u0446\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 0,001");
-      if (l.price !== undefined && (!Number.isInteger(l.price) || l.price < 0))
-        throw new HttpError(400, "bad_price", "\u0426\u0435\u043D\u0430 \u2014 \u0446\u0435\u043B\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u0433\u044F\u043F\u0438\u043A\u043E\u0432, \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
-      if (t === "receipt" && l.price === undefined)
-        throw new HttpError(400, "no_price", "\u0412 \u043F\u0440\u0438\u0451\u043C\u043A\u0435 \u043D\u0443\u0436\u043D\u0430 \u0446\u0435\u043D\u0430 \u0437\u0430\u043A\u0443\u043F\u043A\u0438");
-      await tx`insert into wh.doc_lines (doc_id, tenant_id, line_no, item_id, pack_id, qty, qty_base, price, lot_no, expires_at)
-               values (${doc.id}, ${ctx.tenantId}, ${++n}, ${item.id}, ${l.pack_id ?? null}, ${fromMilli(qty)},
-                       ${fromMilli(qtyBase)}, ${l.price ?? null}, ${l.lot_no ?? null}, ${l.expires_at ?? null})`;
-    }
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "create",
-      objectType: "doc",
-      objectId: doc.id,
-      after: body
-    });
-    return { id: doc.id, number: Number(doc.number), status: "draft" };
-  });
-}
-async function lockDoc(tx, tenantId, id) {
-  if (!isUuid2(id))
-    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  const [d] = await tx`select * from wh.docs where tenant_id = ${tenantId} and id = ${id} for update`;
-  if (!d)
-    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
-  return d;
-}
-async function checkPeriod(tx, ctx, companyId, date) {
-  const [c] = await tx`select closed_until from core.companies where id = ${companyId}`;
-  if (c?.closed_until && new Date(c.closed_until) >= date && ctx.role !== "owner")
-    throw new HttpError(409, "period_closed", "\u041F\u0435\u0440\u0438\u043E\u0434 \u0437\u0430\u043A\u0440\u044B\u0442: \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0437\u0430\u0434\u043D\u0438\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u0435\u0446");
-}
-async function postDoc(sql, ctx, id) {
-  requireRole(ctx, "storekeeper");
-  return inTx(sql, async (tx) => {
-    const d = await lockDoc(tx, ctx.tenantId, id);
-    if (!MANUAL_TYPES.includes(d.type))
-      throw new HttpError(409, "wrong_type", "\u042D\u0442\u043E\u0442 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442\u0441\u044F \u0441\u0432\u043E\u0438\u043C \u043C\u0435\u0442\u043E\u0434\u043E\u043C");
-    if (d.status === "posted")
-      return { id, status: "posted", already: true };
-    if (d.status !== "draft")
-      throw new HttpError(409, "bad_status", `\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u0432 \u0441\u0442\u0430\u0442\u0443\u0441\u0435 ${d.status}`);
-    if (d.type === "write_off")
-      requireRole(ctx, "manager");
-    await checkPeriod(tx, ctx, d.company_id, new Date(d.doc_date));
-    const lines = await tx`select * from wh.doc_lines where doc_id = ${id} order by line_no`;
-    const reqs = [];
-    for (const l of lines) {
-      const q = toMilli(l.qty_base);
-      const lineCost = l.price === null ? undefined : mulDiv(Number(l.price), toMilli(l.qty), 1000);
-      switch (d.type) {
-        case "receipt": {
-          const [b] = await tx`insert into wh.batches (tenant_id, item_id, partner_id, lot_no, received_at, expires_at, unit_cost)
-            values (${ctx.tenantId}, ${l.item_id}, ${d.partner_id}, ${l.lot_no}, ${d.doc_date}, ${l.expires_at},
-                    ${(lineCost / (q / 1000)).toFixed(4)}) returning id`;
-          reqs.push({ warehouseId: d.warehouse_to, itemId: l.item_id, qty: q, cost: lineCost, batch: b.id, lineId: l.id });
-          break;
-        }
-        case "opening":
-        case "surplus":
-          reqs.push({ warehouseId: d.warehouse_to, itemId: l.item_id, qty: q, cost: lineCost, batch: null, lineId: l.id });
-          break;
-        case "write_off":
-          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: "auto", lineId: l.id });
-          break;
-        case "return_to_supplier": {
-          const [r] = await tx`
-            select coalesce(sum(case when d2.type = 'receipt' then l2.qty_base else -l2.qty_base end), 0) as avail
-            from wh.doc_lines l2 join wh.docs d2 on d2.id = l2.doc_id
-            where d2.tenant_id = ${ctx.tenantId} and d2.partner_id = ${d.partner_id} and l2.item_id = ${l.item_id}
-              and d2.status = 'posted' and d2.type in ('receipt','return_to_supplier')`;
-          if (q > toMilli(r.avail))
-            throw new HttpError(409, "return_exceeds_receipt", "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u043F\u0440\u0438\u043D\u044F\u0442\u043E \u043E\u0442 \u044D\u0442\u043E\u0433\u043E \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430");
-          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: `partner:${d.partner_id}`, costFromBatch: true, lineId: l.id });
-          break;
-        }
-        case "transfer":
-          reqs.push({ warehouseId: d.warehouse_from, itemId: l.item_id, qty: -q, batch: "auto", lineId: l.id });
-          break;
-      }
-    }
-    let transit = null;
-    if (d.type === "transfer") {
-      transit = await transitWarehouse(tx, ctx.tenantId, d.company_id);
-      await lockBalances(tx, ctx.tenantId, reqs.flatMap((r) => [[r.warehouseId, r.itemId], [transit, r.itemId]]));
-    }
-    const res = await applyMoves(tx, ctx.tenantId, id, d.doc_date, reqs);
-    if (transit) {
-      await applyMoves(tx, ctx.tenantId, id, d.doc_date, res.moves.map((m) => ({
-        warehouseId: transit,
-        itemId: m.itemId,
-        qty: -m.qty,
-        cost: -m.cost,
-        batch: m.batchId,
-        lineId: m.lineId
-      })));
-    }
-    await tx`update wh.docs set status = 'posted', posted_at = now() where id = ${id}`;
-    await audit(tx, { tenantId: ctx.tenantId, userId: ctx.userId, module: "wh", action: "post", objectType: "doc", objectId: id });
-    await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: id, type: d.type });
-    return { id, status: "posted" };
-  });
-}
-async function cancelDoc(sql, ctx, id) {
-  requireRole(ctx, "manager");
-  return sql.begin(async (tx) => {
-    const d = await lockDoc(tx, ctx.tenantId, id);
-    if (d.status === "cancelled")
-      return { id, status: "cancelled", already: true };
-    if (d.type === "count_adjust")
-      throw new HttpError(409, "wrong_type", "\u0418\u0442\u043E\u0433 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438 \u043D\u0435 \u043E\u0442\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F; \u043F\u0440\u043E\u0432\u0435\u0434\u0438\u0442\u0435 \u043D\u043E\u0432\u0443\u044E \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044E");
-    if (d.type === "transfer") {
-      const [rcv] = await tx`select 1 from wh.docs where base_doc_id = ${id} and type = 'transfer_receive' and status = 'posted'`;
-      if (rcv)
-        throw new HttpError(409, "already_received", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0443\u0436\u0435 \u043F\u0440\u0438\u043D\u044F\u0442\u043E, \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0435\u043B\u044C\u0437\u044F");
-    }
-    if (d.type === "sale") {
-      const [ret] = await tx`select 1 from wh.docs where base_doc_id = ${id} and type = 'sale_return' and status = 'posted'`;
-      if (ret)
-        throw new HttpError(409, "has_returns", "\u041F\u043E \u0447\u0435\u043A\u0443 \u0435\u0441\u0442\u044C \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u044B, \u0441\u043D\u0430\u0447\u0430\u043B\u0430 \u043E\u0442\u043C\u0435\u043D\u0438\u0442\u0435 \u0438\u0445");
-    }
-    if (d.status === "posted") {
-      await checkPeriod(tx, ctx, d.company_id, new Date(d.doc_date));
-      await reverseDoc(tx, ctx.tenantId, id, d.doc_date);
-    }
-    await tx`update wh.docs set status = 'cancelled', cancelled_at = now() where id = ${id}`;
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "cancel",
-      objectType: "doc",
-      objectId: id,
-      before: { status: d.status }
-    });
-    await emit(tx, ctx.tenantId, "wh.doc.cancelled", { doc_id: id, type: d.type });
-    return { id, status: "cancelled" };
-  });
-}
-async function receiveTransfer(sql, ctx, id, received) {
-  requireRole(ctx, "cashier");
-  return sql.begin(async (tx) => {
-    const d = await lockDoc(tx, ctx.tenantId, id);
-    if (d.type !== "transfer")
-      throw new HttpError(409, "wrong_type", "\u042D\u0442\u043E \u043D\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435");
-    if (d.status !== "posted")
-      throw new HttpError(409, "bad_status", "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u043D\u0435 \u043F\u0440\u043E\u0432\u0435\u0434\u0435\u043D\u043E \u0438\u043B\u0438 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E");
-    const [prev] = await tx`select id from wh.docs where base_doc_id = ${id} and type = 'transfer_receive' and status = 'posted'`;
-    if (prev)
-      return { id: prev.id, already: true };
-    const transit = await transitWarehouse(tx, ctx.tenantId, d.company_id);
-    const got = new Map;
-    for (const r of received ?? []) {
-      const item = await resolveItem(tx, ctx.tenantId, r.item);
-      if (!item)
-        throw new HttpError(400, "unknown_item", `\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D: ${r.item}`);
-      const q = toMilli(r.qty);
-      if (q < 0)
-        throw new HttpError(400, "bad_quantity", "\u041E\u0442\u0440\u0438\u0446\u0430\u0442\u0435\u043B\u044C\u043D\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E");
-      got.set(item.id, (got.get(item.id) ?? 0) + q);
-    }
-    const inTransit = await tx`select item_id, batch_id, qty, cost, line_id from wh.moves
-                               where doc_id = ${id} and warehouse_id = ${transit} and qty > 0 and reverses is null order by id`;
-    const sent = new Map;
-    for (const m of inTransit)
-      sent.set(m.item_id, (sent.get(m.item_id) ?? 0) + toMilli(m.qty));
-    for (const [item, q] of got) {
-      if (!sent.has(item))
-        throw new HttpError(400, "not_in_transfer", "\u042D\u0442\u043E\u0433\u043E \u0442\u043E\u0432\u0430\u0440\u0430 \u043D\u0435\u0442 \u0432 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0438");
-      if (q > sent.get(item))
-        throw new HttpError(409, "received_more", "\u041F\u0440\u0438\u043D\u044F\u0442\u043E \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u043E");
-    }
-    const [rd] = await tx`insert into wh.docs (tenant_id, company_id, type, doc_date, status, warehouse_from, warehouse_to,
-                                                base_doc_id, created_by, posted_at)
-                          values (${ctx.tenantId}, ${d.company_id}, 'transfer_receive', now(), 'posted', ${transit},
-                                  ${d.warehouse_to}, ${id}, ${ctx.userId}, now()) returning id, doc_date`;
-    const reqs = [];
-    const left = new Map(got);
-    let shortage = 0;
-    for (const m of inTransit) {
-      const q = toMilli(m.qty), c = Number(m.cost);
-      const take = Math.min(q, left.get(m.item_id) ?? 0);
-      left.set(m.item_id, (left.get(m.item_id) ?? 0) - take);
-      const takeCost = mulDiv(c, take, q);
-      if (take > 0) {
-        reqs.push({ warehouseId: transit, itemId: m.item_id, qty: -take, cost: takeCost, batch: m.batch_id });
-        reqs.push({ warehouseId: d.warehouse_to, itemId: m.item_id, qty: take, cost: takeCost, batch: m.batch_id });
-      }
-      if (q - take > 0) {
-        reqs.push({ warehouseId: transit, itemId: m.item_id, qty: -(q - take), cost: c - takeCost, batch: m.batch_id });
-        shortage += c - takeCost;
-      }
-    }
-    await applyMoves(tx, ctx.tenantId, rd.id, rd.doc_date, reqs);
-    await audit(tx, {
-      tenantId: ctx.tenantId,
-      userId: ctx.userId,
-      module: "wh",
-      action: "receive",
-      objectType: "doc",
-      objectId: rd.id,
-      after: { transfer_id: id, shortage_cost: shortage }
-    });
-    await emit(tx, ctx.tenantId, "wh.doc.posted", { doc_id: rd.id, type: "transfer_receive", shortage_cost: shortage });
-    return { id: rd.id, shortage_cost: shortage };
-  });
-}
+// src/http.ts
+init_qty();
+init_docs();
 
 // src/wh/sales.ts
+init_auth();
+init_qty();
+init_ledger();
+init_docs();
 var STOCKED = new Set(["goods", "ingredient", "semi", "consumable", "tare"]);
 var SOURCES = new Set(["pos", "wolt", "bolt", "api"]);
 var MAX_DEPTH = 8;
@@ -1494,7 +1992,11 @@ async function returnSale(sql, ctx, source, saleExternalId, body) {
 }
 
 // src/wh/counts.ts
-var isUuid3 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+init_auth();
+init_qty();
+init_ledger();
+init_docs();
+var isUuid4 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 async function startCount(sql, ctx, body) {
   requireRole(ctx, "storekeeper");
   return sql.begin(async (tx) => {
@@ -1510,7 +2012,7 @@ async function startCount(sql, ctx, body) {
   });
 }
 async function lockCount(tx, tenantId, id) {
-  if (!isUuid3(id))
+  if (!isUuid4(id))
     throw new HttpError(404, "not_found", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
   const [c] = await tx`select * from wh.counts where tenant_id = ${tenantId} and id = ${id} for update`;
   if (!c)
@@ -1602,6 +2104,10 @@ async function completeCount(sql, ctx, id) {
 }
 
 // src/wh/catalog.ts
+init_db();
+init_auth();
+init_qty();
+init_docs();
 async function reaches(tx, tenantId, start, target) {
   const seen = new Set;
   const stack = [start];
@@ -1763,6 +2269,9 @@ async function turnover(sql, ctx, q) {
 }
 
 // src/wh/reports.ts
+init_auth();
+init_qty();
+init_docs();
 var TZ = process.env.ERP_TZ ?? "Asia/Baku";
 function date(q, key, required) {
   const v = q.get(key);
@@ -2047,7 +2556,12 @@ var TITLES = {
 };
 var MONEY = new Set(["cost", "count_diff_cost", "revenue", "margin", "shortage_cost", "surplus_cost", "net_cost", "retail", "sale_price"]);
 
+// src/core/importer.ts
+init_auth();
+init_qty();
+
 // src/core/xlsx.ts
+init_qty();
 var dec = new TextDecoder;
 var enc = new TextEncoder;
 function unzip(buf) {
@@ -2275,6 +2789,7 @@ function writeCsv(rows) {
 }
 
 // src/core/importer.ts
+init_docs();
 var norm = (s) => s.toLowerCase().replace(/\u0451/g, "\u0435").replace(/[.\s_-]+/g, " ").trim();
 var SHEETS = {
   items: ["\u0442\u043E\u0432\u0430\u0440\u044B", "items", "\u043D\u043E\u043C\u0435\u043D\u043A\u043B\u0430\u0442\u0443\u0440\u0430"],
@@ -2547,7 +3062,9 @@ function importTemplate() {
 }
 
 // src/core/lists.ts
-var isUuid4 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+init_auth();
+init_qty();
+var isUuid5 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var limitOf = (q, def = 100, max = 500) => {
   const n = Number(q.get("limit") ?? def);
   if (!Number.isInteger(n) || n < 1 || n > max)
@@ -2596,7 +3113,7 @@ async function items(sql, ctx, q) {
       coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
         from core.item_packs p where p.item_id = i.id), '[]') as packs,
       coalesce((select json_agg(b.code order by b.code) from core.barcodes b where b.item_id = i.id), '[]') as barcodes,
-      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe, i.sale_price, i.photo is not null as has_photo
+      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe, i.sale_price, i.photo is not null as has_photo, i.track_units
     from core.items i left join wh.item_settings s on s.item_id = i.id
     where i.tenant_id = ${ctx.tenantId}
       and (${term} = '' or i.code ilike ${like} or i.name ilike ${like}
@@ -2612,7 +3129,7 @@ async function items(sql, ctx, q) {
 }
 async function recipe(sql, ctx, itemId) {
   requireRole(ctx, "cashier");
-  if (!isUuid4(itemId))
+  if (!isUuid5(itemId))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [r] = await sql`select r.id, r.valid_from, r.yield_qty from wh.recipes r
     where r.tenant_id = ${ctx.tenantId} and r.item_id = ${itemId} and r.valid_from <= now()
@@ -2642,7 +3159,7 @@ async function docList(sql, ctx, q, onlyId = null) {
     throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
   if (status && !["draft", "posted", "cancelled", "held"].includes(status))
     throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
-  if (wh && !isUuid4(wh))
+  if (wh && !isUuid5(wh))
     throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const before = q.get("before") ? Number(q.get("before")) : null;
   if (before !== null && !Number.isSafeInteger(before))
@@ -2678,7 +3195,7 @@ async function docList(sql, ctx, q, onlyId = null) {
 }
 async function docGet(sql, ctx, id) {
   requireRole(ctx, "cashier");
-  if (!isUuid4(id))
+  if (!isUuid5(id))
     throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [d] = await docList(sql, ctx, new URLSearchParams({ limit: "1" }), id);
   if (!d)
@@ -2690,10 +3207,15 @@ async function docGet(sql, ctx, id) {
       (select coalesce(sum(m.cost), 0) from wh.moves m where m.line_id = l.id and m.reverses is null) as cost
     from wh.doc_lines l join core.items i on i.id = l.item_id left join core.item_packs p on p.id = l.pack_id
     where l.doc_id = ${id} order by l.line_no`;
+  const ev = await sql`select distinct u.item_id, u.inv_no from wh.unit_events e join wh.units u on u.id = e.unit_id
+    where e.doc_id = ${id} and e.kind <> 'cancelled' order by u.inv_no`;
+  const invs = new Map;
+  for (const e of ev)
+    invs.set(e.item_id, [...invs.get(e.item_id) ?? [], e.inv_no]);
   return { ...d, lines: lines.map((l) => {
     const { price, amount, cost, ...rest } = l;
     const expires_at = l.expires_at instanceof Date ? l.expires_at.toISOString().slice(0, 10) : l.expires_at;
-    return { ...rest, expires_at, ...seeCost ? {
+    return { ...rest, expires_at, units: invs.get(l.item_id) ?? null, ...seeCost ? {
       price: price == null ? null : Number(price),
       sum: price == null ? null : mulDiv(Number(price), toMilli(l.qty), 1000),
       amount: amount == null ? null : Number(amount),
@@ -2716,7 +3238,7 @@ async function countList(sql, ctx, q) {
 async function stockRules(sql, ctx, q) {
   requireRole(ctx, "cashier");
   const wh = q.get("warehouse_id");
-  if (wh && !isUuid4(wh))
+  if (wh && !isUuid5(wh))
     throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return sql`select r.warehouse_id, w.name as warehouse, r.item_id, i.code, i.name, r.min_qty, r.max_qty
     from wh.stock_rules r join wh.warehouses w on w.id = r.warehouse_id join core.items i on i.id = r.item_id
@@ -2724,7 +3246,12 @@ async function stockRules(sql, ctx, q) {
 }
 
 // src/wh/purchasing.ts
-var isUuid5 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+init_db();
+init_auth();
+init_qty();
+init_docs();
+init_units();
+var isUuid6 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var TZ2 = process.env.ERP_TZ ?? "Asia/Baku";
 var money2 = (v, what) => {
   if (!Number.isSafeInteger(v) || v < 0)
@@ -2734,7 +3261,7 @@ var money2 = (v, what) => {
 var dateOnly = (v) => v instanceof Date ? v.toISOString().slice(0, 10) : v == null ? null : String(v).slice(0, 10);
 async function updateItem(sql, ctx, id, b) {
   requireRole(ctx, "manager");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [before] = await tx`select id, name, sale_price, photo is not null as has_photo from core.items
@@ -2749,6 +3276,16 @@ async function updateItem(sql, ctx, id, b) {
     if (b?.sale_price !== undefined) {
       const p = b.sale_price === null ? null : money2(b.sale_price, "\u0426\u0435\u043D\u0430 \u043F\u0440\u043E\u0434\u0430\u0436\u0438");
       await tx`update core.items set sale_price = ${p} where id = ${id}`;
+    }
+    if (b?.track_units !== undefined) {
+      if (typeof b.track_units !== "boolean")
+        throw new HttpError(400, "bad_field", "track_units: \u0434\u0430 \u0438\u043B\u0438 \u043D\u0435\u0442");
+      const [st] = await tx`select coalesce(sum(abs(qty)), 0) as q from wh.balances where item_id = ${id}`;
+      const [un] = await tx`select count(*)::int as n from wh.units where item_id = ${id} and condition <> 'voided'`;
+      const [cur] = await tx`select track_units from core.items where id = ${id}`;
+      if (cur.track_units !== b.track_units && (Number(st.q) !== 0 || un.n > 0))
+        throw new HttpError(409, "has_stock", "\u0423\u0447\u0451\u0442 \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C \u0432\u043A\u043B\u044E\u0447\u0430\u0435\u0442\u0441\u044F \u0438 \u0432\u044B\u043A\u043B\u044E\u0447\u0430\u0435\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0443 \u0442\u043E\u0432\u0430\u0440\u0430 \u0431\u0435\u0437 \u043E\u0441\u0442\u0430\u0442\u043A\u043E\u0432");
+      await tx`update core.items set track_units = ${b.track_units} where id = ${id}`;
     }
     if (b?.photo !== undefined) {
       if (b.photo !== null && (typeof b.photo !== "string" || b.photo.length > 400000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.photo)))
@@ -2770,10 +3307,10 @@ async function updateItem(sql, ctx, id, b) {
 }
 async function itemDetail(sql, ctx, id) {
   requireRole(ctx, "cashier");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [it] = await sql`
-    select i.id, i.code, i.name, i.kind, i.base_uom, i.sale_price, i.photo,
+    select i.id, i.code, i.name, i.kind, i.base_uom, i.sale_price, i.photo, i.track_units,
       coalesce(s.is_alcohol, false) as is_alcohol, coalesce(s.track_expiry, false) as track_expiry,
       coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
         from core.item_packs p where p.item_id = i.id), '[]') as packs,
@@ -2813,6 +3350,8 @@ async function itemDetail(sql, ctx, id) {
     base_uom: it.base_uom,
     is_alcohol: it.is_alcohol,
     track_expiry: it.track_expiry,
+    track_units: it.track_units,
+    units: it.track_units ? await unitSummary(sql, it.id) : undefined,
     sale_price: it.sale_price === null ? null : Number(it.sale_price),
     photo: it.photo,
     packs: parse(it.packs),
@@ -2928,7 +3467,7 @@ async function createOrder(sql, ctx, b) {
     const w = await getWarehouse(tx, ctx.tenantId, b.warehouse_id);
     if (!w || w.kind === "transit")
       throw new HttpError(400, "bad_warehouse", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u0441\u043A\u043B\u0430\u0434");
-    if (!isUuid5(b.partner_id))
+    if (!isUuid6(b.partner_id))
       throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A");
     const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
     if (!p)
@@ -2977,7 +3516,7 @@ async function listOrders(sql, ctx, q) {
   if (status && !["open", "closed", "cancelled"].includes(status))
     throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
   const pid = q.get("partner_id");
-  if (pid && !isUuid5(pid))
+  if (pid && !isUuid6(pid))
     throw new HttpError(400, "bad_ref", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const rows = await sql`
     select o.id, o.number, o.status, o.expected_at, o.created_at, o.note, p.name as partner, o.partner_id, w.name as warehouse, o.warehouse_id,
@@ -3003,7 +3542,7 @@ async function listOrders(sql, ctx, q) {
 }
 async function getOrder(sql, ctx, id) {
   requireRole(ctx, "storekeeper");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [o] = await sql`select o.*, p.name as partner, w.name as warehouse, u.name as created_by_name
     from wh.purchase_orders o join core.partners p on p.id = o.partner_id join wh.warehouses w on w.id = o.warehouse_id
@@ -3042,7 +3581,7 @@ async function getOrder(sql, ctx, id) {
 }
 async function receiveOrder(sql, ctx, id, b) {
   requireRole(ctx, "storekeeper");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [o] = await tx`select * from wh.purchase_orders where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
@@ -3093,7 +3632,7 @@ async function receiveOrder(sql, ctx, id, b) {
 }
 async function setOrderStatus(sql, ctx, id, to) {
   requireRole(ctx, "manager");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u0417\u0430\u043A\u0430\u0437 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   return inTx(sql, async (tx) => {
     const [o] = await tx`select status from wh.purchase_orders where tenant_id = ${ctx.tenantId} and id = ${id} for update`;
@@ -3153,7 +3692,7 @@ async function partnerBalances(sql, ctx) {
 }
 async function partnerLedger(sql, ctx, id) {
   requireRole(ctx, "manager");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u041A\u043E\u043D\u0442\u0440\u0430\u0433\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   const [p] = await sql`select x.* from (${partnerTotals(sql, ctx.tenantId)}) x where x.id = ${id}`;
   if (!p)
@@ -3194,7 +3733,7 @@ async function createPayment(sql, ctx, b) {
   if (Number.isNaN(paidAt.getTime()))
     throw new HttpError(400, "bad_date", "\u041D\u0435\u0432\u0435\u0440\u043D\u0430\u044F \u0434\u0430\u0442\u0430 \u043E\u043F\u043B\u0430\u0442\u044B");
   return inTx(sql, async (tx) => {
-    if (!isUuid5(b.partner_id))
+    if (!isUuid6(b.partner_id))
       throw new HttpError(400, "no_partner", "\u041D\u0435 \u0443\u043A\u0430\u0437\u0430\u043D \u043A\u043E\u043D\u0442\u0440\u0430\u0433\u0435\u043D\u0442");
     const [p] = await tx`select id from core.partners where tenant_id = ${ctx.tenantId} and id = ${b.partner_id}`;
     if (!p)
@@ -3205,7 +3744,7 @@ async function createPayment(sql, ctx, b) {
       if (cs.length !== 1)
         throw new HttpError(400, "no_company", "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u044E\u0440\u043B\u0438\u0446\u043E, \u0441 \u043A\u043E\u0442\u043E\u0440\u043E\u0433\u043E \u043F\u043B\u0430\u0442\u0438\u0442\u0435");
       companyId = cs[0].id;
-    } else if (!isUuid5(companyId) || !(await tx`select 1 from core.companies where tenant_id = ${ctx.tenantId} and id = ${companyId}`).length)
+    } else if (!isUuid6(companyId) || !(await tx`select 1 from core.companies where tenant_id = ${ctx.tenantId} and id = ${companyId}`).length)
       throw new HttpError(400, "no_company", "\u042E\u0440\u043B\u0438\u0446\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E");
     const [y] = await tx`insert into core.payments (tenant_id, company_id, partner_id, direction, amount, paid_at, method, note, created_by)
       values (${ctx.tenantId}, ${companyId}, ${p.id}, ${direction}, ${b.amount}, ${paidAt}, ${method},
@@ -3217,7 +3756,7 @@ async function createPayment(sql, ctx, b) {
 }
 async function cancelPayment(sql, ctx, id) {
   requireRole(ctx, "manager");
-  if (!isUuid5(id))
+  if (!isUuid6(id))
     throw new HttpError(404, "not_found", "\u041E\u043F\u043B\u0430\u0442\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430");
   return inTx(sql, async (tx) => {
     const [y] = await tx`update core.payments set cancelled_at = now() where tenant_id = ${ctx.tenantId} and id = ${id} and cancelled_at is null returning id`;
@@ -3233,7 +3772,10 @@ async function cancelPayment(sql, ctx, id) {
 }
 
 // src/wh/journal.ts
-var isUuid6 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+init_auth();
+init_qty();
+init_docs();
+var isUuid7 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 var DOC_TYPES2 = [
   "receipt",
   "write_off",
@@ -3331,7 +3873,7 @@ var OBJECTS = ["doc", "item", "count", "user", "company", "purchase_order", "pay
 async function actions(sql, ctx, q) {
   requireRole(ctx, "manager");
   const uid = q.get("user_id"), ot = q.get("object_type");
-  if (uid && !isUuid6(uid))
+  if (uid && !isUuid7(uid))
     throw new HttpError(400, "bad_ref", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
   if (ot && !OBJECTS.includes(ot))
     throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u043E\u0431\u044A\u0435\u043A\u0442\u0430");
@@ -3375,6 +3917,9 @@ async function actions(sql, ctx, q) {
     before_status: r.b_status
   }));
 }
+
+// src/http.ts
+init_units();
 
 // src/ui/app.html
 var app_default = `<!doctype html>
@@ -3555,6 +4100,10 @@ const KIND = { goods: "\u0422\u043E\u0432\u0430\u0440", ingredient: "\u0418\u043
 const WH_KIND = { store: "\u041C\u0430\u0433\u0430\u0437\u0438\u043D", bar: "\u0411\u0430\u0440", kitchen: "\u041A\u0443\u0445\u043D\u044F", central: "\u0426\u0435\u043D\u0442\u0440\u0430\u043B\u044C\u043D\u044B\u0439", van: "\u041C\u0430\u0448\u0438\u043D\u0430", employee: "\u0423 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430", transit: "\u0412 \u043F\u0443\u0442\u0438" };
 const DOC = { receipt: "\u041F\u0440\u0438\u0451\u043C\u043A\u0430", write_off: "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435", transfer: "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435", transfer_receive: "\u041F\u0440\u0438\u0451\u043C \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u044F", return_to_supplier: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443",
   surplus: "\u0418\u0437\u043B\u0438\u0448\u043A\u0438", opening: "\u041D\u0430\u0447\u0430\u043B\u044C\u043D\u044B\u0435 \u043E\u0441\u0442\u0430\u0442\u043A\u0438", sale: "\u041F\u0440\u043E\u0434\u0430\u0436\u0430", sale_return: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u043A\u0443\u043F\u0430\u0442\u0435\u043B\u044F", count_adjust: "\u0418\u0442\u043E\u0433 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438" };
+const COND = { new: ["\u041D\u043E\u0432\u043E\u0435", "ok"], used: ["\u0411/\u0443", ""], needs_repair: ["\u0422\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430", "warn"], in_repair: ["\u0412 \u0440\u0435\u043C\u043E\u043D\u0442\u0435", "warn"], broken: ["\u041D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435", "bad"],
+  written_off: ["\u0421\u043F\u0438\u0441\u0430\u043D\u043E", "bad"], returned: ["\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443", ""] };
+const ctag = (c) => { const [t, k] = COND[c] || [c, ""]; return h("span", { class: "tag " + k }, t); };
+const ACTIVE_COND = ["new", "used", "needs_repair", "in_repair", "broken"];
 const STATUS = { draft: ["\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A", "warn"], posted: ["\u041F\u0440\u043E\u0432\u0435\u0434\u0451\u043D", "ok"], cancelled: ["\u041E\u0442\u043C\u0435\u043D\u0451\u043D", "bad"], held: ["\u041E\u0442\u043B\u043E\u0436\u0435\u043D", "warn"], open: ["\u0418\u0434\u0451\u0442", "warn"], completed: ["\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430", "ok"] };
 const tag = (s) => { const [t, c] = STATUS[s] || [s, ""]; return h("span", { class: "tag " + c }, t); };
 function normQty(v) { return String(v ?? "").trim().replace(",", ".").replace(/\\s/g, ""); }
@@ -3641,6 +4190,7 @@ const ICONS = {
   counts: "M9 3h6v3H9zM6 5h12v16H6zM9 11l2 2 4-4M9 17h6",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
+  units: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
   users: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 7a4 4 0 1 0 0 .01M21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
@@ -3655,12 +4205,12 @@ function icon(name) {
 }
 const PAGES = [
   ["home", "\u0413\u043B\u0430\u0432\u043D\u0430\u044F", "cashier", "\u0420\u0430\u0431\u043E\u0442\u0430"], ["stock", "\u041E\u0441\u0442\u0430\u0442\u043A\u0438", "cashier"], ["items", "\u0422\u043E\u0432\u0430\u0440\u044B", "cashier"],
-  ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["orders", "\u0417\u0430\u043A\u0430\u0437\u044B \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430\u043C", "storekeeper"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
+  ["units", "\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u0438 \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442", "cashier"], ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["orders", "\u0417\u0430\u043A\u0430\u0437\u044B \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430\u043C", "storekeeper"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
   ["journal", "\u0416\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", "cashier"],
   ["partners", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0438 \u0438 \u0434\u043E\u043B\u0433\u0438", "manager", "\u0414\u0435\u043D\u044C\u0433\u0438"], ["reports", "\u041E\u0442\u0447\u0451\u0442\u044B", "cashier", "\u0410\u043D\u0430\u043B\u0438\u0437"],
   ["catalog", "\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438", "storekeeper", "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438"], ["import", "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel", "manager"], ["users", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438", "owner"],
 ];
-const PARENT = { doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
+const PARENT = { unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
 function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 window.addEventListener("hashchange", route);
@@ -3701,7 +4251,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    journal: journalView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, units: unitsView, unit: unitView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -3834,6 +4384,9 @@ async function itemView(id) {
       const b = { name: name.value.trim() }; const p = toQepik(price.value); b.sale_price = p === undefined ? null : p;
       await api("PATCH", "/api/core/v1/items/" + it.id, b); toast("\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E"); cache.items = null; route(); }); } },
       h("div", { class: "row" }, field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", name), field("\u0426\u0435\u043D\u0430 \u043F\u0440\u043E\u0434\u0430\u0436\u0438 \u0437\u0430 " + it.base_uom + ", \u20BC", price)), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C")))) : null,
+    it.track_units ? h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("b", {}, "\u0415\u0434\u0438\u043D\u0438\u0446\u044B \u043F\u043E \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044E"), h("span", { style: "flex:1" }),
+        h("button", { class: "b s", onclick: () => go("#units/" + encodeURIComponent(it.code)) }, "\u0412\u0441\u0435 \u0435\u0434\u0438\u043D\u0438\u0446\u044B")),
+      it.units.length ? h("table", { style: "margin-top:6px" }, it.units.map((u) => h("tr", {}, h("td", {}, u.warehouse || "\u2014"), h("td", {}, ctag(u.condition)), h("td", { class: "n" }, u.n + " \u0448\u0442.")))) : h("div", { class: "empty" }, "\u0415\u0434\u0438\u043D\u0438\u0446 \u043D\u0435\u0442")) : null,
     h("div", { class: "card" }, h("b", {}, "\u041E\u0441\u0442\u0430\u0442\u043A\u0438 \u043F\u043E \u0441\u043A\u043B\u0430\u0434\u0430\u043C"), it.stock.length ? h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, h("tr", {}, h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", { class: "n" }, "\u041E\u0441\u0442\u0430\u0442\u043E\u043A"), h("th", { class: "n" }, "\u041C\u0438\u043D\u0438\u043C\u0443\u043C"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
       it.stock.map((s) => h("tr", {}, h("td", {}, s.warehouse), h("td", { class: "n" }, h("span", { class: Number(s.qty) < 0 ? "tag bad" : s.min_qty != null && Number(s.qty) < Number(s.min_qty) ? "tag warn" : "" }, qty(s.qty))),
         h("td", { class: "n muted" }, s.min_qty != null ? qty(s.min_qty) : "\u2014"), ME.can_see_cost ? h("td", { class: "n" }, money(s.cost)) : null)))) : h("div", { class: "empty" }, "\u041D\u0430 \u0441\u043A\u043B\u0430\u0434\u0430\u0445 \u043D\u0435\u0442")),
@@ -3907,6 +4460,83 @@ async function orderView(id) {
     : h("button", { class: "b d", onclick: (e) => { if (confirm("\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0430\u043A\u0430\u0437 \u2116" + o.number + "?")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/cancel"); route(); }); } }, "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0430\u043A\u0430\u0437"));
   card.append(acts);
   return [ph("\u0417\u0430\u043A\u0430\u0437 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443 \u2116" + o.number, h("button", { class: "b", onclick: () => go("#orders") }, "\u0412\u0441\u0435 \u0437\u0430\u043A\u0430\u0437\u044B")), card];
+}
+
+// ---------- \u0442\u0435\u0445\u043D\u0438\u043A\u0430 \u0438 \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442 ----------
+async function unitsView(itemCode) {
+  const whs = await warehouses();
+  const wh = whSelect(whs, "", { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" });
+  const cond = h("select", {}, h("option", { value: "active" }, "\u0412\u0441\u0435 \u0432 \u0440\u0430\u0431\u043E\u0442\u0435"), ACTIVE_COND.map((c) => h("option", { value: c }, COND[c][0])),
+    h("option", { value: "written_off" }, "\u0421\u043F\u0438\u0441\u0430\u043D\u043E"), h("option", { value: "returned" }, "\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u043E \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443"));
+  const qIn = h("input", { type: "search", placeholder: "\u0418\u043D\u0432. \u043D\u043E\u043C\u0435\u0440, \u0441\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 \u0438\u043B\u0438 \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", value: itemCode || "" });
+  const out = h("div", {}), tiles = h("div", { class: "tiles" });
+  let timer;
+  async function draw() {
+    const q = new URLSearchParams({ condition: cond.value }); if (wh.value) q.set("warehouse_id", wh.value); if (qIn.value.trim()) q.set("q", qIn.value.trim());
+    const rows = await get("/api/wh/v1/units?" + q);
+    const all = cond.value === "active" ? rows : await get("/api/wh/v1/units?condition=active" + (wh.value ? "&warehouse_id=" + wh.value : "") + (qIn.value.trim() ? "&q=" + encodeURIComponent(qIn.value.trim()) : ""));
+    const cnt = (c) => all.filter((u) => u.condition === c).length;
+    tiles.replaceChildren(tile("\u0412\u0441\u0435\u0433\u043E \u0432 \u0440\u0430\u0431\u043E\u0442\u0435", all.length), tile("\u041C\u043E\u0436\u043D\u043E \u0432\u044B\u0434\u0430\u0442\u044C", cnt("new") + cnt("used"), { tone: "ok" }), tile("\u0422\u0440\u0435\u0431\u0443\u0435\u0442 \u0440\u0435\u043C\u043E\u043D\u0442\u0430", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
+      tile("\u0412 \u0440\u0435\u043C\u043E\u043D\u0442\u0435", cnt("in_repair"), { tone: cnt("in_repair") ? "warn" : "" }), tile("\u041D\u0435\u0440\u0430\u0431\u043E\u0447\u0435\u0435", cnt("broken"), { tone: cnt("broken") ? "bad" : "" }));
+    out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u041D\u043E\u043C\u0435\u0440"), h("th", {}, "\u0427\u0442\u043E"), h("th", {}, "\u0413\u0434\u0435"), h("th", {}, "\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
+      rows.map((u) => h("tr", { class: "click", onclick: () => go("#unit/" + encodeURIComponent(u.inv_no)) }, h("td", {}, h("b", {}, u.inv_no), u.serial_no ? h("div", { class: "muted small" }, "s/n " + u.serial_no) : null),
+        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "\u0432 \u043F\u0443\u0442\u0438") : (u.warehouse || "\u2014")), h("td", {}, ctag(u.condition)),
+        ME.can_see_cost ? h("td", { class: "n" }, u.cost != null ? money(u.cost) : "") : null))))
+      : h("div", { class: "empty" }, "\u0415\u0434\u0438\u043D\u0438\u0446 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E. \u041E\u043D\u0438 \u043F\u043E\u044F\u0432\u043B\u044F\u044E\u0442\u0441\u044F \u043F\u0440\u0438 \u043F\u0440\u0438\u0451\u043C\u043A\u0435 \u0442\u043E\u0432\u0430\u0440\u0430 \u0441 \u0443\u0447\u0451\u0442\u043E\u043C \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C."));
+  }
+  [wh, cond].forEach((x) => x.addEventListener("change", () => guard(null, draw)));
+  qIn.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => guard(null, draw), 250); });
+  await draw();
+  return [ph("\u0422\u0435\u0445\u043D\u0438\u043A\u0430 \u0438 \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442", can("storekeeper") ? h("button", { class: "b p", onclick: () => go("#newdoc/receipt") }, "\u041F\u0440\u0438\u0451\u043C\u043A\u0430") : null), tiles,
+    h("div", { class: "card" }, h("div", { class: "row" }, field("\u041F\u043E\u0438\u0441\u043A", qIn), field("\u0421\u043A\u043B\u0430\u0434", wh), field("\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", cond))), h("div", { class: "card" }, out)];
+}
+const EV = { created: "\u041F\u043E\u0441\u0442\u0443\u043F\u0438\u043B\u0430", moved: "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0430", condition: "\u0421\u043C\u0435\u043D\u0430 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u044F", written_off: "\u0421\u043F\u0438\u0441\u0430\u043D\u0430", returned: "\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0435\u043D\u0430 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443", cancelled: "\u041E\u0442\u043C\u0435\u043D\u0430 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430", edited: "\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u044B \u0434\u0430\u043D\u043D\u044B\u0435" };
+async function unitView(ref) {
+  const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref));
+  const active = ACTIVE_COND.includes(u.condition);
+  const photo = h("div", { class: "photo" }, u.photo ? h("img", { src: u.photo, alt: u.inv_no }) : initials(u.name));
+  const left = h("div", {}, photo,
+    can("storekeeper") ? h("div", { class: "actions" }, h("input", { type: "file", accept: "image/*", hidden: true, id: "uph", onchange: (e) => guard(null, async () => {
+      const f = e.target.files[0]; if (!f) return; await api("PATCH", "/api/wh/v1/units/" + u.id, { photo: await resizeImage(f) }); toast("\u0424\u043E\u0442\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E"); route(); }) }),
+      h("button", { class: "b s", onclick: () => $("#uph").click() }, u.photo ? "\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0444\u043E\u0442\u043E" : "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0444\u043E\u0442\u043E")) : null,
+    h("div", { class: "card", style: "margin-top:12px" }, h("table", {}, [["\u0418\u043D\u0432. \u043D\u043E\u043C\u0435\u0440", u.inv_no], ["\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440", u.serial_no || "\u2014"], ["\u0422\u043E\u0432\u0430\u0440", h("a", { href: "#item/" + u.item_id }, u.name)],
+      ["\u0413\u0434\u0435", u.in_transit ? "\u0432 \u043F\u0443\u0442\u0438" : (u.warehouse || "\u2014")], ["\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", ctag(u.condition)], u.cost != null && ["\u0421\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C", money(u.cost)],
+      ["\u0413\u0430\u0440\u0430\u043D\u0442\u0438\u044F \u0434\u043E", u.warranty_until ? h("span", { class: u.warranty_until < today() ? "tag bad" : "" }, date(u.warranty_until)) : "\u2014"],
+      ...Object.entries(u.attrs || {}).map(([k, v]) => [k, String(v)]), u.note && ["\u0417\u0430\u043C\u0435\u0442\u043A\u0430", u.note]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
+  const blocks = [];
+  if (active && can("storekeeper")) {
+    const to = h("select", {}, ACTIVE_COND.filter((c) => c !== u.condition).map((c) => h("option", { value: c }, COND[c][0])));
+    const reason = h("input", { placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u043D\u0435 \u0432\u0441\u0430\u0441\u044B\u0432\u0430\u0435\u0442, \u0441\u043B\u043E\u043C\u0430\u043D\u043E \u043A\u043E\u043B\u0435\u0441\u043E" });
+    const ph_ = h("input", { type: "file", accept: "image/*" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "\u0421\u043C\u0435\u043D\u0438\u0442\u044C \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435"), h("form", { onsubmit: (e) => { e.preventDefault(); guard(e.target.querySelector("button"), async () => {
+      if (!reason.value.trim()) throw new Error("\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u043F\u0440\u0438\u0447\u0438\u043D\u0443");
+      const b = { condition: to.value, reason: reason.value.trim() }; if (ph_.files[0]) b.photo = await resizeImage(ph_.files[0], 800);
+      await post("/api/wh/v1/units/" + u.id + "/condition", b); toast("\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u043E"); route(); }); } },
+      h("div", { class: "row" }, field("\u041D\u043E\u0432\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", to), field("\u041F\u0440\u0438\u0447\u0438\u043D\u0430", reason), field("\u0424\u043E\u0442\u043E (\u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E)", ph_)), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "\u0421\u043C\u0435\u043D\u0438\u0442\u044C")))));
+    const serial = h("input", { value: u.serial_no || "" }), warr = h("input", { type: "date", value: u.warranty_until || "" }), note = h("input", { value: u.note || "" });
+    const attrs = h("textarea", { rows: 3, placeholder: "\u041C\u043E\u0434\u0435\u043B\u044C: Karcher NT 30/1\\n\u041C\u043E\u0449\u043D\u043E\u0441\u0442\u044C, \u0412\u0442: 1380" }); attrs.value = Object.entries(u.attrs || {}).map(([k, v]) => k + ": " + v).join("\\n");
+    blocks.push(h("div", { class: "card" }, h("b", {}, "\u0414\u0430\u043D\u043D\u044B\u0435 \u0435\u0434\u0438\u043D\u0438\u0446\u044B"), h("form", { onsubmit: (e) => { e.preventDefault(); guard(e.target.querySelector("button"), async () => {
+      const a = {}; for (const line of attrs.value.split(/\\r?\\n/)) { const i = line.indexOf(":"); if (i > 0) a[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
+      await api("PATCH", "/api/wh/v1/units/" + u.id, { serial_no: serial.value.trim() || null, warranty_until: warr.value || null, note: note.value.trim() || null, attrs: a }); toast("\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E"); route(); }); } },
+      h("div", { class: "row" }, field("\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440", serial), field("\u0413\u0430\u0440\u0430\u043D\u0442\u0438\u044F \u0434\u043E", warr), field("\u0417\u0430\u043C\u0435\u0442\u043A\u0430", note)), field("\u0425\u0430\u0440\u0430\u043A\u0442\u0435\u0440\u0438\u0441\u0442\u0438\u043A\u0438, \u043F\u043E \u043E\u0434\u043D\u043E\u0439 \u0432 \u0441\u0442\u0440\u043E\u043A\u0435 \xAB\u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435: \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u0435\xBB", attrs),
+      h("div", { class: "actions" }, h("button", { class: "b", type: "submit" }, "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C")))));
+  }
+  if (active && can("manager") && !u.in_transit) {
+    const reasons = await load("reasons", "/api/wh/v1/reasons");
+    const r = h("select", {}, h("option", { value: "" }, "\u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F"), reasons.map((x) => h("option", { value: x.code }, x.name)));
+    const note = h("input", { placeholder: "\u041F\u043E\u0434\u0440\u043E\u0431\u043D\u043E\u0441\u0442\u0438" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "\u0421\u043F\u0438\u0441\u0430\u0442\u044C"), h("div", { class: "row" }, field("\u041F\u0440\u0438\u0447\u0438\u043D\u0430 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F", r), field("\u041A\u043E\u043C\u043C\u0435\u043D\u0442\u0430\u0440\u0438\u0439", note)),
+      h("div", { class: "actions" }, h("button", { class: "b d", onclick: (e) => { if (!r.value) return toast("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u0438\u0447\u0438\u043D\u0443");
+        if (confirm("\u0421\u043F\u0438\u0441\u0430\u0442\u044C " + u.inv_no + "? \u041E\u0441\u0442\u0430\u0442\u043E\u043A \u0443\u043C\u0435\u043D\u044C\u0448\u0438\u0442\u0441\u044F \u043D\u0430 1 \u0448\u0442.")) guard(e.target, async () => { const x = await post("/api/wh/v1/units/" + u.id + "/write-off", { reason: r.value, note: note.value.trim() || undefined }); toast("\u0421\u043F\u0438\u0441\u0430\u043D\u043E, \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u2116" + x.doc_number); route(); }); } }, "\u0421\u043F\u0438\u0441\u0430\u0442\u044C \u0435\u0434\u0438\u043D\u0438\u0446\u0443"))));
+  }
+  const hist = h("div", { class: "card" }, h("b", {}, "\u0418\u0441\u0442\u043E\u0440\u0438\u044F"), h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, u.events.map((e) => h("tr", {},
+    h("td", { class: "small", style: "white-space:nowrap" }, dt(e.at)),
+    h("td", {}, h("b", {}, EV[e.kind] || e.kind), e.doc_id ? [" \xB7 ", h("a", { href: "#doc/" + e.doc_id }, (DOC[e.doc_type] || "\u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442") + " \u2116" + e.doc_number)] : null,
+      h("div", { class: "small" }, [e.from_condition || e.to_condition ? (e.from_condition ? (COND[e.from_condition] || [e.from_condition])[0] + " \u2192 " : "") + (e.to_condition ? (COND[e.to_condition] || [e.to_condition])[0] : "") : null,
+        e.from_warehouse || e.to_warehouse ? (e.from_warehouse || "\u2014") + " \u2192 " + (e.to_warehouse || "\u2014") : null, e.reason].filter(Boolean).join(" \xB7 ")),
+      e.has_photo ? h("button", { class: "b s", onclick: (ev) => guard(ev.target, async () => { const r = await get("/api/wh/v1/units/" + u.id + "/events/" + e.id + "/photo"); ev.target.replaceWith(h("img", { src: r.photo, style: "max-width:240px;border-radius:8px;margin-top:6px" })); }) }, "\u0424\u043E\u0442\u043E") : null),
+    h("td", { class: "small muted" }, e.user || ""))))));
+  return [ph(u.inv_no + " \xB7 " + u.name, h("button", { class: "b", onclick: () => go("#units") }, "\u0412\u0441\u044F \u0442\u0435\u0445\u043D\u0438\u043A\u0430")), h("div", { class: "split" }, left, h("div", {}, blocks, hist))];
 }
 
 // ---------- \u0436\u0443\u0440\u043D\u0430\u043B ----------
@@ -4111,6 +4741,23 @@ async function newDocView(type) {
       field("\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E", l.qty), field("\u0415\u0434\u0438\u043D\u0438\u0446\u0430", l.packSel), withPrice ? field("\u0426\u0435\u043D\u0430 \u0437\u0430 \u0435\u0434., \u20BC", l.price) : h("span"),
       h("button", { type: "button", class: "b s d", title: "\u0423\u0431\u0440\u0430\u0442\u044C \u0441\u0442\u0440\u043E\u043A\u0443", onclick: () => { lines.splice(lines.indexOf(l), 1); l.el.remove(); recalc(); } }, "\xD7"),
       it.track_expiry && withPrice ? h("div", { class: "row", style: "grid-column:1/-1" }, field("\u041F\u0430\u0440\u0442\u0438\u044F", l.lot), field("\u0413\u043E\u0434\u0435\u043D \u0434\u043E", l.exp)) : null);
+    if (it.track_units && needFrom) {
+      l.qty.value = "0"; l.qty.readOnly = true; l.packSel.disabled = true; l.checks = [];
+      const box2 = h("div", { style: "grid-column:1/-1" }, h("div", { class: "muted small" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u043E\u043C\u0435\u0440\u043E\u0432\u2026"));
+      l.el.append(box2);
+      (async () => {
+        if (!from.value) { box2.replaceChildren(h("div", { class: "msg warn" }, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434, \u043F\u043E\u0442\u043E\u043C \u0434\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0442\u043E\u0432\u0430\u0440 \u0437\u0430\u043D\u043E\u0432\u043E")); return; }
+        const us = await get("/api/wh/v1/units?condition=active&item=" + it.id + "&warehouse_id=" + from.value);
+        if (!us.length) { box2.replaceChildren(h("div", { class: "msg warn" }, "\u041D\u0430 \u044D\u0442\u043E\u043C \u0441\u043A\u043B\u0430\u0434\u0435 \u043D\u0435\u0442 \u0435\u0434\u0438\u043D\u0438\u0446 \u044D\u0442\u043E\u0433\u043E \u0442\u043E\u0432\u0430\u0440\u0430")); return; }
+        box2.replaceChildren(h("div", { class: "muted small" }, "\u041E\u0442\u043C\u0435\u0442\u044C\u0442\u0435, \u043A\u0430\u043A\u0438\u0435 \u0435\u0434\u0438\u043D\u0438\u0446\u044B:"), us.map((u) => { const cb = h("input", { type: "checkbox", onchange: () => { l.qty.value = String(l.checks.filter((c) => c.cb.checked).length); recalc(); } });
+          l.checks.push({ u, cb }); return h("label", { class: "check" }, cb, u.inv_no + (u.serial_no ? " \xB7 s/n " + u.serial_no : "") + " \xB7 ", ctag(u.condition)); }));
+      })().catch((e) => box2.replaceChildren(errBox(e)));
+    } else if (it.track_units) {
+      l.serials = h("textarea", { rows: 2, placeholder: "\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0435 \u043D\u043E\u043C\u0435\u0440\u0430, \u043F\u043E \u043E\u0434\u043D\u043E\u043C\u0443 \u0432 \u0441\u0442\u0440\u043E\u043A\u0435 (\u043C\u043E\u0436\u043D\u043E \u043D\u0435 \u0437\u0430\u043F\u043E\u043B\u043D\u044F\u0442\u044C)" });
+      l.cond = h("select", {}, ACTIVE_COND.map((c) => h("option", { value: c }, COND[c][0])));
+      l.el.append(h("div", { class: "row", style: "grid-column:1/-1" }, h("div", { style: "flex:3 1 240px" }, field("\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0435 \u043D\u043E\u043C\u0435\u0440\u0430", l.serials)), field("\u0421\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435", l.cond),
+        h("div", { class: "muted small", style: "flex:1 1 100%" }, "\u041A\u0430\u0436\u0434\u0430\u044F \u0448\u0442\u0443\u043A\u0430 \u043F\u043E\u043B\u0443\u0447\u0438\u0442 \u0441\u0432\u043E\u0439 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440.")));
+    }
     lines.push(l); box.append(l.el); l.qty.focus(); l.qty.select(); recalc();
   }
   function recalc() {
@@ -4130,10 +4777,17 @@ async function newDocView(type) {
       if (orderRef.value.trim()) body.order_ref = orderRef.value.trim();
       for (const l of lines) {
         const line = { item: l.item.id, qty: normQty(l.qty.value) };
-        if (!line.qty || !(Number(line.qty) > 0)) throw new Error("\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0434\u043B\u044F \xAB" + l.item.name + "\xBB \u0434\u043E\u043B\u0436\u043D\u043E \u0431\u044B\u0442\u044C \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+        if (!l.checks && (!line.qty || !(Number(line.qty) > 0))) throw new Error("\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0434\u043B\u044F \xAB" + l.item.name + "\xBB \u0434\u043E\u043B\u0436\u043D\u043E \u0431\u044B\u0442\u044C \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
         if (l.pack) line.pack_id = l.pack.id;
         if (withPrice) { const p = toQepik(l.price.value); if (p === undefined && priceRequired) throw new Error("\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0446\u0435\u043D\u0443 \u0434\u043B\u044F \xAB" + l.item.name + "\xBB"); if (p !== undefined) line.price = p; }
         if (l.lot.value.trim()) line.lot_no = l.lot.value.trim(); if (l.exp.value) line.expires_at = l.exp.value;
+        if (l.checks) { line.units = l.checks.filter((c) => c.cb.checked).map((c) => c.u.id); if (!line.units.length) throw new Error("\u041E\u0442\u043C\u0435\u0442\u044C\u0442\u0435 \u0435\u0434\u0438\u043D\u0438\u0446\u044B \xAB" + l.item.name + "\xBB"); line.qty = String(line.units.length); }
+        if (l.serials) {
+          const n = Number(line.qty); if (!Number.isInteger(n)) throw new Error("\xAB" + l.item.name + "\xBB \u0441\u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044F \u0446\u0435\u043B\u044B\u043C\u0438 \u0448\u0442\u0443\u043A\u0430\u043C\u0438");
+          const ser = l.serials.value.split(/\\r?\\n/).map((x) => x.trim()).filter(Boolean);
+          if (ser.length > n) throw new Error("\u0421\u0435\u0440\u0438\u0439\u043D\u044B\u0445 \u043D\u043E\u043C\u0435\u0440\u043E\u0432 \u0431\u043E\u043B\u044C\u0448\u0435, \u0447\u0435\u043C \u0448\u0442\u0443\u043A: \xAB" + l.item.name + "\xBB");
+          line.units = Array.from({ length: n }, (_, k) => ({ serial_no: ser[k] || undefined, condition: l.cond.value }));
+        }
         body.lines.push(line);
       }
       const d = await post("/api/wh/v1/docs", body);
@@ -4167,7 +4821,8 @@ async function docView(id) {
   const recvInputs = [];
   const lines = h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), h("th", { class: "n" }, "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E"), receiving ? h("th", { class: "n" }, "\u041F\u0440\u0438\u043D\u044F\u0442\u043E") : null,
       ME.can_see_cost ? h("th", { class: "n" }, "\u0426\u0435\u043D\u0430") : null, ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0443\u043C\u043C\u0430") : null, ME.can_see_cost && d.status === "posted" ? h("th", { class: "n" }, "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
-    d.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, [l.code, l.lot_no && "\u043F\u0430\u0440\u0442\u0438\u044F " + l.lot_no, l.expires_at && "\u0434\u043E " + date(l.expires_at)].filter(Boolean).join(" \xB7 "))),
+    d.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, [l.code, l.lot_no && "\u043F\u0430\u0440\u0442\u0438\u044F " + l.lot_no, l.expires_at && "\u0434\u043E " + date(l.expires_at)].filter(Boolean).join(" \xB7 ")),
+        l.units ? h("div", { class: "small" }, l.units.map((n, i) => [i ? ", " : "", h("a", { href: "#unit/" + encodeURIComponent(n) }, n)])) : null),
       h("td", { class: "n" }, qty(l.qty) + " " + (l.pack || l.base_uom), l.pack ? h("div", { class: "muted small" }, qty(l.qty_base) + " " + l.base_uom) : null),
       receiving ? h("td", { class: "n" }, (recvInputs[recvInputs.length] = { code: l.code, inp: h("input", { inputmode: "decimal", value: l.qty_base, style: "max-width:110px;text-align:right" }) }).inp) : null,
       ME.can_see_cost ? h("td", { class: "n" }, l.price != null ? money(l.price) : l.amount != null ? money(l.amount) : "") : null,
@@ -4332,11 +4987,12 @@ async function catItems() {
   const inp = { code: h("input", { required: true }), name: h("input", { required: true }), kind: h("select", {}, Object.entries(KIND).map(([k, v]) => h("option", { value: k }, v))),
     unit: h("select", {}, [["pcs", "\u0448\u0442"], ["kg", "\u043A\u0433"], ["l", "\u043B"], ["g", "\u0433"], ["ml", "\u043C\u043B"], ["pack", "\u0443\u043F\u0430\u043A"]].map(([v, t]) => h("option", { value: v }, t))),
     packName: h("input", { placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u041A\u0435\u0433 30 \u043B" }), packFactor: h("input", { inputmode: "decimal", placeholder: "30" }), barcode: h("input", { inputmode: "numeric" }),
-    alcohol: h("input", { type: "checkbox" }), expiry: h("input", { type: "checkbox" }) };
+    alcohol: h("input", { type: "checkbox" }), expiry: h("input", { type: "checkbox" }), units: h("input", { type: "checkbox" }) };
   const create = can("manager") ? form([field("\u041A\u043E\u0434", inp.code), field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", inp.name), field("\u0412\u0438\u0434", inp.kind), field("\u0411\u0430\u0437\u043E\u0432\u0430\u044F \u0435\u0434\u0438\u043D\u0438\u0446\u0430", inp.unit), field("\u0428\u0442\u0440\u0438\u0445\u043A\u043E\u0434", inp.barcode),
-      field("\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0430", inp.packName), field("\u0421\u043A\u043E\u043B\u044C\u043A\u043E \u0432 \u0443\u043F\u0430\u043A\u043E\u0432\u043A\u0435", inp.packFactor), h("label", { class: "check" }, inp.alcohol, "\u0410\u043B\u043A\u043E\u0433\u043E\u043B\u044C"), h("label", { class: "check" }, inp.expiry, "\u0423\u0447\u0438\u0442\u044B\u0432\u0430\u0442\u044C \u0441\u0440\u043E\u043A\u0438 \u0433\u043E\u0434\u043D\u043E\u0441\u0442\u0438")],
+      field("\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0430", inp.packName), field("\u0421\u043A\u043E\u043B\u044C\u043A\u043E \u0432 \u0443\u043F\u0430\u043A\u043E\u0432\u043A\u0435", inp.packFactor), h("label", { class: "check" }, inp.alcohol, "\u0410\u043B\u043A\u043E\u0433\u043E\u043B\u044C"), h("label", { class: "check" }, inp.expiry, "\u0423\u0447\u0438\u0442\u044B\u0432\u0430\u0442\u044C \u0441\u0440\u043E\u043A\u0438 \u0433\u043E\u0434\u043D\u043E\u0441\u0442\u0438"), h("label", { class: "check" }, inp.units, "\u0423\u0447\u0451\u0442 \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C: \u0443 \u043A\u0430\u0436\u0434\u043E\u0439 \u0448\u0442\u0443\u043A\u0438 \u0441\u0432\u043E\u0439 \u043D\u043E\u043C\u0435\u0440 \u0438 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 (\u0442\u0435\u0445\u043D\u0438\u043A\u0430, \u043C\u0435\u0431\u0435\u043B\u044C, \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442)")],
     "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0442\u043E\u0432\u0430\u0440", async () => {
-      const b = { code: inp.code.value.trim(), name: inp.name.value.trim(), kind: inp.kind.value, base_uom: inp.unit.value, is_alcohol: inp.alcohol.checked, track_batches: inp.expiry.checked, track_expiry: inp.expiry.checked };
+      const b = { code: inp.code.value.trim(), name: inp.name.value.trim(), kind: inp.kind.value, base_uom: inp.unit.value, is_alcohol: inp.alcohol.checked, track_batches: inp.expiry.checked, track_expiry: inp.expiry.checked, track_units: inp.units.checked };
+      if (b.track_units && b.track_expiry) throw new Error("\u0423\u0447\u0451\u0442 \u043F\u043E \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u043C \u0438 \u0441\u0440\u043E\u043A\u0438 \u0433\u043E\u0434\u043D\u043E\u0441\u0442\u0438 \u0432\u043C\u0435\u0441\u0442\u0435 \u043D\u0435 \u0432\u0435\u0434\u0443\u0442\u0441\u044F");
       if (inp.barcode.value.trim()) b.barcodes = [inp.barcode.value.trim()];
       if (inp.packName.value.trim() || inp.packFactor.value.trim()) { if (!inp.packName.value.trim() || !normQty(inp.packFactor.value)) throw new Error("\u0414\u043B\u044F \u0443\u043F\u0430\u043A\u043E\u0432\u043A\u0438 \u043D\u0443\u0436\u043D\u044B \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0438 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E"); b.packs = [{ name: inp.packName.value.trim(), factor: normQty(inp.packFactor.value) }]; }
       await post("/api/core/v1/items", b); toast("\u0422\u043E\u0432\u0430\u0440 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D"); route(); }) : null;
@@ -4547,6 +5203,12 @@ r("GET", `${W}/moves`, async ({ sql, ctx, q }) => {
   };
   return exportRows("moves", rows.map(({ move_id, doc_id, item_id, ...r }) => ({ ...r, doc_type: RU[r.doc_type] ?? r.doc_type, doc_status: RU[r.doc_status] ?? r.doc_status, reversal: r.reversal ? "\u0434\u0430" : "" })), f);
 });
+r("GET", `${W}/units`, ({ sql, ctx, q }) => listUnits(sql, ctx, q));
+r("GET", `${W}/units/:id`, ({ sql, ctx, p }) => getUnit(sql, ctx, decodeURIComponent(p[0])));
+r("PATCH", `${W}/units/:id`, ({ sql, ctx, body, p }) => updateUnit(sql, ctx, decodeURIComponent(p[0]), body));
+r("POST", `${W}/units/:id/condition`, ({ sql, ctx, body, p }) => changeCondition(sql, ctx, decodeURIComponent(p[0]), body));
+r("POST", `${W}/units/:id/write-off`, ({ sql, ctx, body, p }) => writeOffUnit(sql, ctx, decodeURIComponent(p[0]), body), 201);
+r("GET", `${W}/units/:id/events/:ev/photo`, ({ sql, ctx, p }) => eventPhoto(sql, ctx, decodeURIComponent(p[0]), p[1]));
 r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => actions(sql, ctx, q));
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
@@ -4750,6 +5412,23 @@ async function runSmoke(BASE, TOKEN, log = console.log) {
   check("\u0433\u043B\u0430\u0432\u043D\u0430\u044F \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0430", [dash.days.length, dash.tiles.open_orders], [14, 1]);
   const mv = await ok("GET", `${W}/moves?warehouse_id=${wh.id}&limit=1`);
   check("\u0436\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", [mv.length, mv[0]?.doc_type], [1, "receipt"]);
+  await ok("POST", "/api/core/v1/items", { code: `tool-${s}`, name: `Smoke \u043F\u0435\u0440\u0444\u043E\u0440\u0430\u0442\u043E\u0440 ${s}`, kind: "goods", base_uom: "pcs", track_units: true });
+  const ud = await ok("POST", `${W}/docs`, {
+    type: "receipt",
+    warehouse_to: wh.id,
+    partner_id: sup.id,
+    lines: [{ item: `tool-${s}`, qty: 1, price: 250, units: [{ serial_no: `SN-${s}` }] }]
+  });
+  await ok("POST", `${W}/docs/${ud.id}/post`);
+  const [unit] = await ok("GET", `${W}/units?q=SN-${s}`);
+  await ok("POST", `${W}/units/${unit.id}/condition`, { condition: "needs_repair", reason: "\u0441\u0430\u043C\u043E\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430" });
+  const known = await ok("GET", `${W}/reasons`);
+  if (!known.length)
+    await ok("POST", `${W}/reasons`, { code: "damage", name: "\u041F\u043E\u043B\u043E\u043C\u043A\u0430" });
+  const reason = known[0]?.code ?? "damage";
+  const wo = await call("POST", `${W}/units/${unit.id}/write-off`, { reason });
+  const back = await ok("GET", `${W}/units/${unit.id}`);
+  check("\u0435\u0434\u0438\u043D\u0438\u0446\u0430 \u0442\u0435\u0445\u043D\u0438\u043A\u0438: \u043F\u0440\u0438\u0451\u043C\u043A\u0430, \u0440\u0435\u043C\u043E\u043D\u0442, \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435", [unit.condition, wo.status, back.condition, back.events.map((e) => e.kind), await stockOf(wh.id, `tool-${s}`)], ["new", 201, "written_off", ["written_off", "condition", "created"], { qty: "0.000", cost: 0 }]);
   return fails;
 }
 

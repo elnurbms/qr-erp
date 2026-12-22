@@ -4,6 +4,7 @@ import { audit, emit } from "../core/events";
 import { canSeeCost, requireRole, type Ctx } from "../core/auth";
 import { HttpError, fromMilli, mulDiv, toMilli } from "../qty";
 import { createDraft, postDoc, resolveItem, getWarehouse } from "./docs";
+import { unitSummary } from "./units";
 
 const isUuid = (s: unknown) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 const TZ = process.env.ERP_TZ ?? "Asia/Baku";
@@ -30,6 +31,15 @@ export async function updateItem(sql: Sql, ctx: Ctx, id: string, b: any) {
       const p = b.sale_price === null ? null : money(b.sale_price, "Цена продажи");
       await tx`update core.items set sale_price = ${p} where id = ${id}`;
     }
+    if (b?.track_units !== undefined) {
+      if (typeof b.track_units !== "boolean") throw new HttpError(400, "bad_field", "track_units: да или нет");
+      const [st] = await tx`select coalesce(sum(abs(qty)), 0) as q from wh.balances where item_id = ${id}`;
+      const [un] = await tx`select count(*)::int as n from wh.units where item_id = ${id} and condition <> 'voided'`;
+      const [cur] = await tx`select track_units from core.items where id = ${id}`;
+      if (cur.track_units !== b.track_units && (Number(st.q) !== 0 || un.n > 0))
+        throw new HttpError(409, "has_stock", "Учёт по единицам включается и выключается только у товара без остатков");
+      await tx`update core.items set track_units = ${b.track_units} where id = ${id}`;
+    }
     if (b?.photo !== undefined) {
       if (b.photo !== null && (typeof b.photo !== "string" || b.photo.length > 400_000
           || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.photo)))
@@ -47,7 +57,7 @@ export async function itemDetail(sql: Sql, ctx: Ctx, id: string) {
   requireRole(ctx, "cashier");
   if (!isUuid(id)) throw new HttpError(404, "not_found", "Товар не найден");
   const [it] = await sql`
-    select i.id, i.code, i.name, i.kind, i.base_uom, i.sale_price, i.photo,
+    select i.id, i.code, i.name, i.kind, i.base_uom, i.sale_price, i.photo, i.track_units,
       coalesce(s.is_alcohol, false) as is_alcohol, coalesce(s.track_expiry, false) as track_expiry,
       coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
         from core.item_packs p where p.item_id = i.id), '[]') as packs,
@@ -80,6 +90,7 @@ export async function itemDetail(sql: Sql, ctx: Ctx, id: string) {
   })() : undefined;
   return {
     id: it.id, code: it.code, name: it.name, kind: it.kind, base_uom: it.base_uom, is_alcohol: it.is_alcohol, track_expiry: it.track_expiry,
+    track_units: it.track_units, units: it.track_units ? await unitSummary(sql, it.id) : undefined,
     sale_price: it.sale_price === null ? null : Number(it.sale_price), photo: it.photo, packs: parse(it.packs), barcodes: parse(it.barcodes),
     sold_30d: sold.qty,
     stock: stock.map((r: any) => ({ warehouse_id: r.warehouse_id, warehouse: r.warehouse, qty: r.qty ?? "0.000", min_qty: r.min_qty, max_qty: r.max_qty,

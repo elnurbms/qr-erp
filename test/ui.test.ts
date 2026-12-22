@@ -285,6 +285,49 @@ test("журнал: движения с фильтром по складу, де
   expect(c.text()).not.toContain("₼");
 });
 
+test("техника: приёмка с серийными номерами, смена состояния, перемещение по номеру, списание", async () => {
+  await w.api.ok("POST", "/api/core/v1/items", { code: "mower", name: "Газонокосилка Stihl", kind: "goods", base_uom: "pcs", track_units: true });
+  const p = await open(w.t.token);
+  await p.go("#newdoc/receipt");
+  await p.set(p.field("Склад"), w.wh.id);
+  await p.set(p.field("Поставщик"), w.sup.id);
+  await p.pick("mower");
+  const ln = p.doc.querySelector(".lines .ln");
+  const [q, pr] = [...ln.querySelectorAll("input")] as any[];
+  await p.set(q, "2"); await p.set(pr, "450");
+  await p.set(ln.querySelector("textarea"), "ST-1\nST-2");
+  await p.click("Провести");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("INV-000001, INV-000002");
+  await p.go("#units");
+  expect(p.text()).toContain("Газонокосилка Stihl");
+  expect(p.text()).toContain("s/n ST-1");
+  await p.go("#unit/INV-000001");
+  await p.set(p.field("Новое состояние"), "needs_repair");
+  await p.set(p.field("Причина"), "Не заводится");
+  await p.click("Сменить");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Не заводится")).toBe(true);
+  expect(p.text()).toContain("Требует ремонта");
+  await p.go("#newdoc/transfer");
+  await p.set(p.field("Откуда"), w.wh.id);
+  await p.set(p.field("Куда"), w.wh2.id);
+  await p.pick("mower");
+  expect(await p.waitText("Отметьте, какие единицы")).toBe(true);
+  const cbs = [...p.doc.querySelectorAll(".lines input[type=checkbox]")] as any[];
+  expect(cbs.length).toBe(2);
+  cbs[1].checked = true; cbs[1].dispatchEvent(new p.win.Event("change", { bubbles: true })); await p.idle();
+  await p.click("Провести");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("INV-000002");
+  await p.go("#unit/INV-000001");
+  await p.set(p.field("Причина списания"), "damage");
+  await p.click("Списать единицу");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Списано")).toBe(true);
+  expect(await stock(sql, w.wh.id, "mower")).toEqual({ qty: "0.000", cost: 0 });
+});
+
 test("выход забывает токен", async () => {
   const p = await open(w.t.token);
   const a = [...p.doc.querySelectorAll("a")].find((x: any) => x.textContent === "Выйти") as any;

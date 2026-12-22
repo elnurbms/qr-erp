@@ -176,6 +176,10 @@ const KIND = { goods: "Товар", ingredient: "Ингредиент", semi: "�
 const WH_KIND = { store: "Магазин", bar: "Бар", kitchen: "Кухня", central: "Центральный", van: "Машина", employee: "У сотрудника", transit: "В пути" };
 const DOC = { receipt: "Приёмка", write_off: "Списание", transfer: "Перемещение", transfer_receive: "Приём перемещения", return_to_supplier: "Возврат поставщику",
   surplus: "Излишки", opening: "Начальные остатки", sale: "Продажа", sale_return: "Возврат покупателя", count_adjust: "Итог инвентаризации" };
+const COND = { new: ["Новое", "ok"], used: ["Б/у", ""], needs_repair: ["Требует ремонта", "warn"], in_repair: ["В ремонте", "warn"], broken: ["Нерабочее", "bad"],
+  written_off: ["Списано", "bad"], returned: ["Возвращено поставщику", ""] };
+const ctag = (c) => { const [t, k] = COND[c] || [c, ""]; return h("span", { class: "tag " + k }, t); };
+const ACTIVE_COND = ["new", "used", "needs_repair", "in_repair", "broken"];
 const STATUS = { draft: ["Черновик", "warn"], posted: ["Проведён", "ok"], cancelled: ["Отменён", "bad"], held: ["Отложен", "warn"], open: ["Идёт", "warn"], completed: ["Завершена", "ok"] };
 const tag = (s) => { const [t, c] = STATUS[s] || [s, ""]; return h("span", { class: "tag " + c }, t); };
 function normQty(v) { return String(v ?? "").trim().replace(",", ".").replace(/\s/g, ""); }
@@ -262,6 +266,7 @@ const ICONS = {
   counts: "M9 3h6v3H9zM6 5h12v16H6zM9 11l2 2 4-4M9 17h6",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
   journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
+  units: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
   users: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 7a4 4 0 1 0 0 .01M21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
@@ -276,12 +281,12 @@ function icon(name) {
 }
 const PAGES = [
   ["home", "Главная", "cashier", "Работа"], ["stock", "Остатки", "cashier"], ["items", "Товары", "cashier"],
-  ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
+  ["units", "Техника и инструмент", "cashier"], ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
   ["journal", "Журнал движений", "cashier"],
   ["partners", "Поставщики и долги", "manager", "Деньги"], ["reports", "Отчёты", "cashier", "Анализ"],
   ["catalog", "Справочники", "storekeeper", "Настройки"], ["import", "Загрузка из Excel", "manager"], ["users", "Сотрудники", "owner"],
 ];
-const PARENT = { doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
+const PARENT = { unit: "units", doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
 function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 window.addEventListener("hashchange", route);
@@ -322,7 +327,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "Загрузка…"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    journal: journalView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, units: unitsView, unit: unitView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -455,6 +460,9 @@ async function itemView(id) {
       const b = { name: name.value.trim() }; const p = toQepik(price.value); b.sale_price = p === undefined ? null : p;
       await api("PATCH", "/api/core/v1/items/" + it.id, b); toast("Сохранено"); cache.items = null; route(); }); } },
       h("div", { class: "row" }, field("Название", name), field("Цена продажи за " + it.base_uom + ", ₼", price)), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "Сохранить")))) : null,
+    it.track_units ? h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("b", {}, "Единицы по состоянию"), h("span", { style: "flex:1" }),
+        h("button", { class: "b s", onclick: () => go("#units/" + encodeURIComponent(it.code)) }, "Все единицы")),
+      it.units.length ? h("table", { style: "margin-top:6px" }, it.units.map((u) => h("tr", {}, h("td", {}, u.warehouse || "—"), h("td", {}, ctag(u.condition)), h("td", { class: "n" }, u.n + " шт.")))) : h("div", { class: "empty" }, "Единиц нет")) : null,
     h("div", { class: "card" }, h("b", {}, "Остатки по складам"), it.stock.length ? h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, h("tr", {}, h("th", {}, "Склад"), h("th", { class: "n" }, "Остаток"), h("th", { class: "n" }, "Минимум"), ME.can_see_cost ? h("th", { class: "n" }, "Себестоимость") : null),
       it.stock.map((s) => h("tr", {}, h("td", {}, s.warehouse), h("td", { class: "n" }, h("span", { class: Number(s.qty) < 0 ? "tag bad" : s.min_qty != null && Number(s.qty) < Number(s.min_qty) ? "tag warn" : "" }, qty(s.qty))),
         h("td", { class: "n muted" }, s.min_qty != null ? qty(s.min_qty) : "—"), ME.can_see_cost ? h("td", { class: "n" }, money(s.cost)) : null)))) : h("div", { class: "empty" }, "На складах нет")),
@@ -528,6 +536,83 @@ async function orderView(id) {
     : h("button", { class: "b d", onclick: (e) => { if (confirm("Отменить заказ №" + o.number + "?")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/cancel"); route(); }); } }, "Отменить заказ"));
   card.append(acts);
   return [ph("Заказ поставщику №" + o.number, h("button", { class: "b", onclick: () => go("#orders") }, "Все заказы")), card];
+}
+
+// ---------- техника и инструмент ----------
+async function unitsView(itemCode) {
+  const whs = await warehouses();
+  const wh = whSelect(whs, "", { all: "Все склады" });
+  const cond = h("select", {}, h("option", { value: "active" }, "Все в работе"), ACTIVE_COND.map((c) => h("option", { value: c }, COND[c][0])),
+    h("option", { value: "written_off" }, "Списано"), h("option", { value: "returned" }, "Возвращено поставщику"));
+  const qIn = h("input", { type: "search", placeholder: "Инв. номер, серийный номер или название", value: itemCode || "" });
+  const out = h("div", {}), tiles = h("div", { class: "tiles" });
+  let timer;
+  async function draw() {
+    const q = new URLSearchParams({ condition: cond.value }); if (wh.value) q.set("warehouse_id", wh.value); if (qIn.value.trim()) q.set("q", qIn.value.trim());
+    const rows = await get("/api/wh/v1/units?" + q);
+    const all = cond.value === "active" ? rows : await get("/api/wh/v1/units?condition=active" + (wh.value ? "&warehouse_id=" + wh.value : "") + (qIn.value.trim() ? "&q=" + encodeURIComponent(qIn.value.trim()) : ""));
+    const cnt = (c) => all.filter((u) => u.condition === c).length;
+    tiles.replaceChildren(tile("Всего в работе", all.length), tile("Можно выдать", cnt("new") + cnt("used"), { tone: "ok" }), tile("Требует ремонта", cnt("needs_repair"), { tone: cnt("needs_repair") ? "warn" : "" }),
+      tile("В ремонте", cnt("in_repair"), { tone: cnt("in_repair") ? "warn" : "" }), tile("Нерабочее", cnt("broken"), { tone: cnt("broken") ? "bad" : "" }));
+    out.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Номер"), h("th", {}, "Что"), h("th", {}, "Где"), h("th", {}, "Состояние"), ME.can_see_cost ? h("th", { class: "n" }, "Стоимость") : null),
+      rows.map((u) => h("tr", { class: "click", onclick: () => go("#unit/" + encodeURIComponent(u.inv_no)) }, h("td", {}, h("b", {}, u.inv_no), u.serial_no ? h("div", { class: "muted small" }, "s/n " + u.serial_no) : null),
+        h("td", {}, u.name, h("div", { class: "muted small" }, u.code)), h("td", {}, u.in_transit ? h("span", { class: "tag warn" }, "в пути") : (u.warehouse || "—")), h("td", {}, ctag(u.condition)),
+        ME.can_see_cost ? h("td", { class: "n" }, u.cost != null ? money(u.cost) : "") : null))))
+      : h("div", { class: "empty" }, "Единиц не найдено. Они появляются при приёмке товара с учётом по единицам."));
+  }
+  [wh, cond].forEach((x) => x.addEventListener("change", () => guard(null, draw)));
+  qIn.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => guard(null, draw), 250); });
+  await draw();
+  return [ph("Техника и инструмент", can("storekeeper") ? h("button", { class: "b p", onclick: () => go("#newdoc/receipt") }, "Приёмка") : null), tiles,
+    h("div", { class: "card" }, h("div", { class: "row" }, field("Поиск", qIn), field("Склад", wh), field("Состояние", cond))), h("div", { class: "card" }, out)];
+}
+const EV = { created: "Поступила", moved: "Перемещена", condition: "Смена состояния", written_off: "Списана", returned: "Возвращена поставщику", cancelled: "Отмена документа", edited: "Изменены данные" };
+async function unitView(ref) {
+  const u = await get("/api/wh/v1/units/" + encodeURIComponent(ref));
+  const active = ACTIVE_COND.includes(u.condition);
+  const photo = h("div", { class: "photo" }, u.photo ? h("img", { src: u.photo, alt: u.inv_no }) : initials(u.name));
+  const left = h("div", {}, photo,
+    can("storekeeper") ? h("div", { class: "actions" }, h("input", { type: "file", accept: "image/*", hidden: true, id: "uph", onchange: (e) => guard(null, async () => {
+      const f = e.target.files[0]; if (!f) return; await api("PATCH", "/api/wh/v1/units/" + u.id, { photo: await resizeImage(f) }); toast("Фото сохранено"); route(); }) }),
+      h("button", { class: "b s", onclick: () => $("#uph").click() }, u.photo ? "Заменить фото" : "Добавить фото")) : null,
+    h("div", { class: "card", style: "margin-top:12px" }, h("table", {}, [["Инв. номер", u.inv_no], ["Серийный номер", u.serial_no || "—"], ["Товар", h("a", { href: "#item/" + u.item_id }, u.name)],
+      ["Где", u.in_transit ? "в пути" : (u.warehouse || "—")], ["Состояние", ctag(u.condition)], u.cost != null && ["Стоимость", money(u.cost)],
+      ["Гарантия до", u.warranty_until ? h("span", { class: u.warranty_until < today() ? "tag bad" : "" }, date(u.warranty_until)) : "—"],
+      ...Object.entries(u.attrs || {}).map(([k, v]) => [k, String(v)]), u.note && ["Заметка", u.note]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
+  const blocks = [];
+  if (active && can("storekeeper")) {
+    const to = h("select", {}, ACTIVE_COND.filter((c) => c !== u.condition).map((c) => h("option", { value: c }, COND[c][0])));
+    const reason = h("input", { placeholder: "Например: не всасывает, сломано колесо" });
+    const ph_ = h("input", { type: "file", accept: "image/*" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "Сменить состояние"), h("form", { onsubmit: (e) => { e.preventDefault(); guard(e.target.querySelector("button"), async () => {
+      if (!reason.value.trim()) throw new Error("Укажите причину");
+      const b = { condition: to.value, reason: reason.value.trim() }; if (ph_.files[0]) b.photo = await resizeImage(ph_.files[0], 800);
+      await post("/api/wh/v1/units/" + u.id + "/condition", b); toast("Состояние изменено"); route(); }); } },
+      h("div", { class: "row" }, field("Новое состояние", to), field("Причина", reason), field("Фото (необязательно)", ph_)), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "Сменить")))));
+    const serial = h("input", { value: u.serial_no || "" }), warr = h("input", { type: "date", value: u.warranty_until || "" }), note = h("input", { value: u.note || "" });
+    const attrs = h("textarea", { rows: 3, placeholder: "Модель: Karcher NT 30/1\nМощность, Вт: 1380" }); attrs.value = Object.entries(u.attrs || {}).map(([k, v]) => k + ": " + v).join("\n");
+    blocks.push(h("div", { class: "card" }, h("b", {}, "Данные единицы"), h("form", { onsubmit: (e) => { e.preventDefault(); guard(e.target.querySelector("button"), async () => {
+      const a = {}; for (const line of attrs.value.split(/\r?\n/)) { const i = line.indexOf(":"); if (i > 0) a[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
+      await api("PATCH", "/api/wh/v1/units/" + u.id, { serial_no: serial.value.trim() || null, warranty_until: warr.value || null, note: note.value.trim() || null, attrs: a }); toast("Сохранено"); route(); }); } },
+      h("div", { class: "row" }, field("Серийный номер", serial), field("Гарантия до", warr), field("Заметка", note)), field("Характеристики, по одной в строке «название: значение»", attrs),
+      h("div", { class: "actions" }, h("button", { class: "b", type: "submit" }, "Сохранить")))));
+  }
+  if (active && can("manager") && !u.in_transit) {
+    const reasons = await load("reasons", "/api/wh/v1/reasons");
+    const r = h("select", {}, h("option", { value: "" }, "Причина списания"), reasons.map((x) => h("option", { value: x.code }, x.name)));
+    const note = h("input", { placeholder: "Подробности" });
+    blocks.push(h("div", { class: "card" }, h("b", {}, "Списать"), h("div", { class: "row" }, field("Причина списания", r), field("Комментарий", note)),
+      h("div", { class: "actions" }, h("button", { class: "b d", onclick: (e) => { if (!r.value) return toast("Выберите причину");
+        if (confirm("Списать " + u.inv_no + "? Остаток уменьшится на 1 шт.")) guard(e.target, async () => { const x = await post("/api/wh/v1/units/" + u.id + "/write-off", { reason: r.value, note: note.value.trim() || undefined }); toast("Списано, документ №" + x.doc_number); route(); }); } }, "Списать единицу"))));
+  }
+  const hist = h("div", { class: "card" }, h("b", {}, "История"), h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, u.events.map((e) => h("tr", {},
+    h("td", { class: "small", style: "white-space:nowrap" }, dt(e.at)),
+    h("td", {}, h("b", {}, EV[e.kind] || e.kind), e.doc_id ? [" · ", h("a", { href: "#doc/" + e.doc_id }, (DOC[e.doc_type] || "документ") + " №" + e.doc_number)] : null,
+      h("div", { class: "small" }, [e.from_condition || e.to_condition ? (e.from_condition ? (COND[e.from_condition] || [e.from_condition])[0] + " → " : "") + (e.to_condition ? (COND[e.to_condition] || [e.to_condition])[0] : "") : null,
+        e.from_warehouse || e.to_warehouse ? (e.from_warehouse || "—") + " → " + (e.to_warehouse || "—") : null, e.reason].filter(Boolean).join(" · ")),
+      e.has_photo ? h("button", { class: "b s", onclick: (ev) => guard(ev.target, async () => { const r = await get("/api/wh/v1/units/" + u.id + "/events/" + e.id + "/photo"); ev.target.replaceWith(h("img", { src: r.photo, style: "max-width:240px;border-radius:8px;margin-top:6px" })); }) }, "Фото") : null),
+    h("td", { class: "small muted" }, e.user || ""))))));
+  return [ph(u.inv_no + " · " + u.name, h("button", { class: "b", onclick: () => go("#units") }, "Вся техника")), h("div", { class: "split" }, left, h("div", {}, blocks, hist))];
 }
 
 // ---------- журнал ----------
@@ -732,6 +817,23 @@ async function newDocView(type) {
       field("Количество", l.qty), field("Единица", l.packSel), withPrice ? field("Цена за ед., ₼", l.price) : h("span"),
       h("button", { type: "button", class: "b s d", title: "Убрать строку", onclick: () => { lines.splice(lines.indexOf(l), 1); l.el.remove(); recalc(); } }, "×"),
       it.track_expiry && withPrice ? h("div", { class: "row", style: "grid-column:1/-1" }, field("Партия", l.lot), field("Годен до", l.exp)) : null);
+    if (it.track_units && needFrom) {
+      l.qty.value = "0"; l.qty.readOnly = true; l.packSel.disabled = true; l.checks = [];
+      const box2 = h("div", { style: "grid-column:1/-1" }, h("div", { class: "muted small" }, "Загрузка номеров…"));
+      l.el.append(box2);
+      (async () => {
+        if (!from.value) { box2.replaceChildren(h("div", { class: "msg warn" }, "Сначала выберите склад, потом добавьте товар заново")); return; }
+        const us = await get("/api/wh/v1/units?condition=active&item=" + it.id + "&warehouse_id=" + from.value);
+        if (!us.length) { box2.replaceChildren(h("div", { class: "msg warn" }, "На этом складе нет единиц этого товара")); return; }
+        box2.replaceChildren(h("div", { class: "muted small" }, "Отметьте, какие единицы:"), us.map((u) => { const cb = h("input", { type: "checkbox", onchange: () => { l.qty.value = String(l.checks.filter((c) => c.cb.checked).length); recalc(); } });
+          l.checks.push({ u, cb }); return h("label", { class: "check" }, cb, u.inv_no + (u.serial_no ? " · s/n " + u.serial_no : "") + " · ", ctag(u.condition)); }));
+      })().catch((e) => box2.replaceChildren(errBox(e)));
+    } else if (it.track_units) {
+      l.serials = h("textarea", { rows: 2, placeholder: "Серийные номера, по одному в строке (можно не заполнять)" });
+      l.cond = h("select", {}, ACTIVE_COND.map((c) => h("option", { value: c }, COND[c][0])));
+      l.el.append(h("div", { class: "row", style: "grid-column:1/-1" }, h("div", { style: "flex:3 1 240px" }, field("Серийные номера", l.serials)), field("Состояние", l.cond),
+        h("div", { class: "muted small", style: "flex:1 1 100%" }, "Каждая штука получит свой инвентарный номер.")));
+    }
     lines.push(l); box.append(l.el); l.qty.focus(); l.qty.select(); recalc();
   }
   function recalc() {
@@ -751,10 +853,17 @@ async function newDocView(type) {
       if (orderRef.value.trim()) body.order_ref = orderRef.value.trim();
       for (const l of lines) {
         const line = { item: l.item.id, qty: normQty(l.qty.value) };
-        if (!line.qty || !(Number(line.qty) > 0)) throw new Error("Количество для «" + l.item.name + "» должно быть больше нуля");
+        if (!l.checks && (!line.qty || !(Number(line.qty) > 0))) throw new Error("Количество для «" + l.item.name + "» должно быть больше нуля");
         if (l.pack) line.pack_id = l.pack.id;
         if (withPrice) { const p = toQepik(l.price.value); if (p === undefined && priceRequired) throw new Error("Укажите цену для «" + l.item.name + "»"); if (p !== undefined) line.price = p; }
         if (l.lot.value.trim()) line.lot_no = l.lot.value.trim(); if (l.exp.value) line.expires_at = l.exp.value;
+        if (l.checks) { line.units = l.checks.filter((c) => c.cb.checked).map((c) => c.u.id); if (!line.units.length) throw new Error("Отметьте единицы «" + l.item.name + "»"); line.qty = String(line.units.length); }
+        if (l.serials) {
+          const n = Number(line.qty); if (!Number.isInteger(n)) throw new Error("«" + l.item.name + "» считается целыми штуками");
+          const ser = l.serials.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+          if (ser.length > n) throw new Error("Серийных номеров больше, чем штук: «" + l.item.name + "»");
+          line.units = Array.from({ length: n }, (_, k) => ({ serial_no: ser[k] || undefined, condition: l.cond.value }));
+        }
         body.lines.push(line);
       }
       const d = await post("/api/wh/v1/docs", body);
@@ -788,7 +897,8 @@ async function docView(id) {
   const recvInputs = [];
   const lines = h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Товар"), h("th", { class: "n" }, "Количество"), receiving ? h("th", { class: "n" }, "Принято") : null,
       ME.can_see_cost ? h("th", { class: "n" }, "Цена") : null, ME.can_see_cost ? h("th", { class: "n" }, "Сумма") : null, ME.can_see_cost && d.status === "posted" ? h("th", { class: "n" }, "Себестоимость") : null),
-    d.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, [l.code, l.lot_no && "партия " + l.lot_no, l.expires_at && "до " + date(l.expires_at)].filter(Boolean).join(" · "))),
+    d.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, [l.code, l.lot_no && "партия " + l.lot_no, l.expires_at && "до " + date(l.expires_at)].filter(Boolean).join(" · ")),
+        l.units ? h("div", { class: "small" }, l.units.map((n, i) => [i ? ", " : "", h("a", { href: "#unit/" + encodeURIComponent(n) }, n)])) : null),
       h("td", { class: "n" }, qty(l.qty) + " " + (l.pack || l.base_uom), l.pack ? h("div", { class: "muted small" }, qty(l.qty_base) + " " + l.base_uom) : null),
       receiving ? h("td", { class: "n" }, (recvInputs[recvInputs.length] = { code: l.code, inp: h("input", { inputmode: "decimal", value: l.qty_base, style: "max-width:110px;text-align:right" }) }).inp) : null,
       ME.can_see_cost ? h("td", { class: "n" }, l.price != null ? money(l.price) : l.amount != null ? money(l.amount) : "") : null,
@@ -953,11 +1063,12 @@ async function catItems() {
   const inp = { code: h("input", { required: true }), name: h("input", { required: true }), kind: h("select", {}, Object.entries(KIND).map(([k, v]) => h("option", { value: k }, v))),
     unit: h("select", {}, [["pcs", "шт"], ["kg", "кг"], ["l", "л"], ["g", "г"], ["ml", "мл"], ["pack", "упак"]].map(([v, t]) => h("option", { value: v }, t))),
     packName: h("input", { placeholder: "Например: Кег 30 л" }), packFactor: h("input", { inputmode: "decimal", placeholder: "30" }), barcode: h("input", { inputmode: "numeric" }),
-    alcohol: h("input", { type: "checkbox" }), expiry: h("input", { type: "checkbox" }) };
+    alcohol: h("input", { type: "checkbox" }), expiry: h("input", { type: "checkbox" }), units: h("input", { type: "checkbox" }) };
   const create = can("manager") ? form([field("Код", inp.code), field("Название", inp.name), field("Вид", inp.kind), field("Базовая единица", inp.unit), field("Штрихкод", inp.barcode),
-      field("Упаковка", inp.packName), field("Сколько в упаковке", inp.packFactor), h("label", { class: "check" }, inp.alcohol, "Алкоголь"), h("label", { class: "check" }, inp.expiry, "Учитывать сроки годности")],
+      field("Упаковка", inp.packName), field("Сколько в упаковке", inp.packFactor), h("label", { class: "check" }, inp.alcohol, "Алкоголь"), h("label", { class: "check" }, inp.expiry, "Учитывать сроки годности"), h("label", { class: "check" }, inp.units, "Учёт по единицам: у каждой штуки свой номер и состояние (техника, мебель, инструмент)")],
     "Добавить товар", async () => {
-      const b = { code: inp.code.value.trim(), name: inp.name.value.trim(), kind: inp.kind.value, base_uom: inp.unit.value, is_alcohol: inp.alcohol.checked, track_batches: inp.expiry.checked, track_expiry: inp.expiry.checked };
+      const b = { code: inp.code.value.trim(), name: inp.name.value.trim(), kind: inp.kind.value, base_uom: inp.unit.value, is_alcohol: inp.alcohol.checked, track_batches: inp.expiry.checked, track_expiry: inp.expiry.checked, track_units: inp.units.checked };
+      if (b.track_units && b.track_expiry) throw new Error("Учёт по единицам и сроки годности вместе не ведутся");
       if (inp.barcode.value.trim()) b.barcodes = [inp.barcode.value.trim()];
       if (inp.packName.value.trim() || inp.packFactor.value.trim()) { if (!inp.packName.value.trim() || !normQty(inp.packFactor.value)) throw new Error("Для упаковки нужны название и количество"); b.packs = [{ name: inp.packName.value.trim(), factor: normQty(inp.packFactor.value) }]; }
       await post("/api/core/v1/items", b); toast("Товар добавлен"); route(); }) : null;

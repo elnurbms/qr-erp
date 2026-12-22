@@ -86,5 +86,19 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   const mv = await ok("GET", `${W}/moves?warehouse_id=${wh.id}&limit=1`);
   check("журнал движений", [mv.length, mv[0]?.doc_type], [1, "receipt"]);
 
+  await ok("POST", "/api/core/v1/items", { code: `tool-${s}`, name: `Smoke перфоратор ${s}`, kind: "goods", base_uom: "pcs", track_units: true });
+  const ud = await ok("POST", `${W}/docs`, { type: "receipt", warehouse_to: wh.id, partner_id: sup.id,
+    lines: [{ item: `tool-${s}`, qty: 1, price: 250, units: [{ serial_no: `SN-${s}` }] }] });
+  await ok("POST", `${W}/docs/${ud.id}/post`);
+  const [unit] = await ok("GET", `${W}/units?q=SN-${s}`);
+  await ok("POST", `${W}/units/${unit.id}/condition`, { condition: "needs_repair", reason: "самопроверка" });
+  const known = await ok("GET", `${W}/reasons`);
+  if (!known.length) await ok("POST", `${W}/reasons`, { code: "damage", name: "Поломка" });
+  const reason = known[0]?.code ?? "damage";
+  const wo = await call("POST", `${W}/units/${unit.id}/write-off`, { reason });
+  const back = await ok("GET", `${W}/units/${unit.id}`);
+  check("единица техники: приёмка, ремонт, списание", [unit.condition, wo.status, back.condition, back.events.map((e: any) => e.kind), await stockOf(wh.id, `tool-${s}`)],
+    ["new", 201, "written_off", ["written_off", "condition", "created"], { qty: "0.000", cost: 0 }]);
+
   return fails;
 }

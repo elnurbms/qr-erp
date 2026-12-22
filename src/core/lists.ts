@@ -60,7 +60,7 @@ export async function items(sql: Sql, ctx: Ctx, q: URLSearchParams) {
       coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
         from core.item_packs p where p.item_id = i.id), '[]') as packs,
       coalesce((select json_agg(b.code order by b.code) from core.barcodes b where b.item_id = i.id), '[]') as barcodes,
-      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe, i.sale_price, i.photo is not null as has_photo
+      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe, i.sale_price, i.photo is not null as has_photo, i.track_units
     from core.items i left join wh.item_settings s on s.item_id = i.id
     where i.tenant_id = ${ctx.tenantId}
       and (${term} = '' or i.code ilike ${like} or i.name ilike ${like}
@@ -132,10 +132,14 @@ export async function docGet(sql: Sql, ctx: Ctx, id: string) {
       (select coalesce(sum(m.cost), 0) from wh.moves m where m.line_id = l.id and m.reverses is null) as cost
     from wh.doc_lines l join core.items i on i.id = l.item_id left join core.item_packs p on p.id = l.pack_id
     where l.doc_id = ${id} order by l.line_no`;
+  const ev = await sql`select distinct u.item_id, u.inv_no from wh.unit_events e join wh.units u on u.id = e.unit_id
+    where e.doc_id = ${id} and e.kind <> 'cancelled' order by u.inv_no`;
+  const invs = new Map<string, string[]>();
+  for (const e of ev) invs.set(e.item_id, [...(invs.get(e.item_id) ?? []), e.inv_no]);
   return { ...d, lines: lines.map((l: any) => {
     const { price, amount, cost, ...rest } = l;
     const expires_at = l.expires_at instanceof Date ? l.expires_at.toISOString().slice(0, 10) : l.expires_at;
-    return { ...rest, expires_at, ...(seeCost ? { price: price == null ? null : Number(price),
+    return { ...rest, expires_at, units: invs.get(l.item_id) ?? null, ...(seeCost ? { price: price == null ? null : Number(price),
       sum: price == null ? null : mulDiv(Number(price), toMilli(l.qty), 1000), amount: amount == null ? null : Number(amount),
       cost: Number(cost) } : {}) };
   }) };

@@ -116,8 +116,10 @@ export async function createItem(sql: Sql, ctx: Ctx, b: any) {
   requireRole(ctx, "manager");
   if (!KINDS.includes(b?.kind)) throw new HttpError(400, "bad_kind", "Неизвестный вид товара");
   return inTx(sql, async (tx) => {
-    const [i] = await tx`insert into core.items (tenant_id, code, name, kind, base_uom)
-                         values (${ctx.tenantId}, ${str(b.code, "code", 64)}, ${str(b.name, "name")}, ${b.kind}, ${str(b.base_uom, "base_uom", 16)})
+    if (b.track_units && (b.track_batches || b.track_expiry))
+      throw new HttpError(400, "bad_field", "Товар с учётом по единицам не ведётся партиями со сроком годности");
+    const [i] = await tx`insert into core.items (tenant_id, code, name, kind, base_uom, track_units)
+                         values (${ctx.tenantId}, ${str(b.code, "code", 64)}, ${str(b.name, "name")}, ${b.kind}, ${str(b.base_uom, "base_uom", 16)}, ${!!b.track_units})
                          on conflict (tenant_id, code) do nothing returning id`;
     if (!i) throw new HttpError(409, "duplicate", "Товар с таким кодом уже есть");
     await tx`insert into wh.item_settings (item_id, tenant_id, is_alcohol, abv, track_batches, track_expiry)

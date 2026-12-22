@@ -11,6 +11,7 @@ import { importFile, importTemplate } from "./core/importer";
 import * as lists from "./core/lists";
 import * as pur from "./wh/purchasing";
 import * as journal from "./wh/journal";
+import * as units from "./wh/units";
 import appHtmlRaw from "./ui/app.html" with { type: "text" };
 const appHtml = appHtmlRaw as unknown as string;
 import { writeCsv, writeXlsx } from "./core/xlsx";
@@ -103,6 +104,12 @@ r("GET", `${W}/moves`, async ({ sql, ctx, q }) => {
   return exportRows("moves", rows.map(({ move_id, doc_id, item_id, ...r }: any) =>
     ({ ...r, doc_type: RU[r.doc_type] ?? r.doc_type, doc_status: RU[r.doc_status] ?? r.doc_status, reversal: r.reversal ? "да" : "" })), f);
 });
+r("GET", `${W}/units`, ({ sql, ctx, q }) => units.listUnits(sql, ctx, q));
+r("GET", `${W}/units/:id`, ({ sql, ctx, p }) => units.getUnit(sql, ctx, decodeURIComponent(p[0])));
+r("PATCH", `${W}/units/:id`, ({ sql, ctx, body, p }) => units.updateUnit(sql, ctx, decodeURIComponent(p[0]), body));
+r("POST", `${W}/units/:id/condition`, ({ sql, ctx, body, p }) => units.changeCondition(sql, ctx, decodeURIComponent(p[0]), body));
+r("POST", `${W}/units/:id/write-off`, ({ sql, ctx, body, p }) => units.writeOffUnit(sql, ctx, decodeURIComponent(p[0]), body), 201);
+r("GET", `${W}/units/:id/events/:ev/photo`, ({ sql, ctx, p }) => units.eventPhoto(sql, ctx, decodeURIComponent(p[0]), p[1]));
 r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => journal.actions(sql, ctx, q));
 
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
