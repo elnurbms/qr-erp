@@ -10,6 +10,7 @@ import * as reports from "./wh/reports";
 import { importFile, importTemplate } from "./core/importer";
 import * as lists from "./core/lists";
 import * as pur from "./wh/purchasing";
+import * as journal from "./wh/journal";
 import appHtmlRaw from "./ui/app.html" with { type: "text" };
 const appHtml = appHtmlRaw as unknown as string;
 import { writeCsv, writeXlsx } from "./core/xlsx";
@@ -89,6 +90,20 @@ r("GET", "/api/core/v1/partner-balances", ({ sql, ctx }) => pur.partnerBalances(
 r("GET", "/api/core/v1/partners/:id/ledger", ({ sql, ctx, p }) => pur.partnerLedger(sql, ctx, p[0]));
 r("POST", "/api/core/v1/payments", ({ sql, ctx, body }) => pur.createPayment(sql, ctx, body), 201);
 r("POST", "/api/core/v1/payments/:id/cancel", ({ sql, ctx, p }) => pur.cancelPayment(sql, ctx, p[0]));
+
+// журналы
+r("GET", `${W}/moves`, async ({ sql, ctx, q }) => {
+  const rows = await journal.moves(sql, ctx, q);
+  const f = q.get("format") ?? "json";
+  if (f === "json") return rows;
+  if (f !== "xlsx" && f !== "csv") throw new HttpError(400, "bad_format", "format: json, xlsx или csv");
+  const RU: Record<string, string> = { receipt: "Приёмка", write_off: "Списание", transfer: "Перемещение", transfer_receive: "Приём перемещения",
+    return_to_supplier: "Возврат поставщику", surplus: "Излишки", opening: "Начальные остатки", sale: "Продажа", sale_return: "Возврат покупателя",
+    count_adjust: "Итог инвентаризации", posted: "проведён", cancelled: "отменён", draft: "черновик", held: "отложен" };
+  return exportRows("moves", rows.map(({ move_id, doc_id, item_id, ...r }: any) =>
+    ({ ...r, doc_type: RU[r.doc_type] ?? r.doc_type, doc_status: RU[r.doc_status] ?? r.doc_status, reversal: r.reversal ? "да" : "" })), f);
+});
+r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => journal.actions(sql, ctx, q));
 
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));

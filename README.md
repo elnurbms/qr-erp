@@ -69,6 +69,11 @@ bunx tsc -p .
 - Долги: `GET /api/core/v1/partner-balances`, `GET /api/core/v1/partners/{id}/ledger`; оплаты `POST /api/core/v1/payments`, `POST …/payments/{id}/cancel`.
   Долг = приёмки по цене − возвраты по себестоимости − оплаты.
 
+## Журналы
+
+- Движения: `GET /api/wh/v1/moves?warehouse_id&item&type&from&to&before&limit&format=xlsx|csv` — каждое изменение остатка, новые сверху.
+- Действия: `GET /api/core/v1/audit?user_id&object_type&from&to&before` — кто что создал, провёл, отменил (управляющий и владелец).
+
 ## Сборка для Railway Function
 
 ```

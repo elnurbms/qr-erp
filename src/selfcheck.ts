@@ -83,6 +83,8 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   check("заказ поставщику принят частично", [got.state, await stockOf(wh.id, `keg-${s}`)], ["partial", { qty: "33.480", cost: 10044 }]);
   const dash = await ok("GET", `${W}/dashboard?warehouse_id=${wh.id}`);
   check("главная страница", [dash.days.length, dash.tiles.open_orders], [14, 1]);
+  const mv = await ok("GET", `${W}/moves?warehouse_id=${wh.id}&limit=1`);
+  check("журнал движений", [mv.length, mv[0]?.doc_type], [1, "receipt"]);
 
   return fails;
 }

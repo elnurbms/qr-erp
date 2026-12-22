@@ -197,6 +197,6 @@ export const TITLES: Record<string, string> = {
   shortage_items: "Позиций с недостачей", shortage_cost: "Недостача, ₼", surplus_items: "Позиций с излишком",
   surplus_cost: "Излишек, ₼", net_cost: "Итог, ₼", min_qty: "Минимум", max_qty: "Максимум", to_order: "Заказать",
   lot_no: "Партия", expires_at: "Годен до", days_left: "Дней осталось", opening: "Начало", in: "Приход", out: "Расход",
-  closing: "Конец", retail: "Розничная сумма, ₼", sale_price: "Цена продажи, ₼",
+  closing: "Конец", doc_status: "Статус", reversal: "Отмена", route: "Маршрут", partner: "Поставщик", source: "Касса", retail: "Розничная сумма, ₼", sale_price: "Цена продажи, ₼",
 };
 export const MONEY = new Set(["cost", "count_diff_cost", "revenue", "margin", "shortage_cost", "surplus_cost", "net_cost", "retail", "sale_price"]);

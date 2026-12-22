@@ -265,6 +265,26 @@ test("карточка товара: цена продажи, наценка, р
   expect(p.text()).toContain("Хлеб");
 });
 
+test("журнал: движения с фильтром по складу, действия сотрудников; кассиру без вкладки действий", async () => {
+  const p = await open(w.t.token);
+  await p.go("#journal");
+  expect(p.text()).toContain("Журнал движений");
+  expect(p.text()).toContain("Приёмка №");
+  expect(p.text()).toContain("Nərimanov → Yasamal");
+  expect(p.text()).toContain("+60 l");
+  await p.set(p.field("Склад"), w.wh2.id);
+  expect(p.text()).not.toContain("Приёмка №1 ");
+  expect(p.text()).toContain("Приём перемещения");
+  await p.click("Действия сотрудников");
+  expect(p.text()).toContain("провёл");
+  expect(p.text()).toContain("Кассир");
+  const c = await open(w.cashier.token);
+  await c.go("#journal");
+  expect(c.text()).toContain("Приёмка №");
+  expect(c.buttons("Действия сотрудников").length).toBe(0);
+  expect(c.text()).not.toContain("₼");
+});
+
 test("выход забывает токен", async () => {
   const p = await open(w.t.token);
   const a = [...p.doc.querySelectorAll("a")].find((x: any) => x.textContent === "Выйти") as any;

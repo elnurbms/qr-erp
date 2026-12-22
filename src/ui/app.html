@@ -261,6 +261,7 @@ const ICONS = {
   partners: "M16 11a4 4 0 1 0-8 0M3 21a9 9 0 0 1 18 0M12 7a3 3 0 1 0 0-.01",
   counts: "M9 3h6v3H9zM6 5h12v16H6zM9 11l2 2 4-4M9 17h6",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
+  journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
   users: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 7a4 4 0 1 0 0 .01M21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
@@ -276,6 +277,7 @@ function icon(name) {
 const PAGES = [
   ["home", "Главная", "cashier", "Работа"], ["stock", "Остатки", "cashier"], ["items", "Товары", "cashier"],
   ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
+  ["journal", "Журнал движений", "cashier"],
   ["partners", "Поставщики и долги", "manager", "Деньги"], ["reports", "Отчёты", "cashier", "Анализ"],
   ["catalog", "Справочники", "storekeeper", "Настройки"], ["import", "Загрузка из Excel", "manager"], ["users", "Сотрудники", "owner"],
 ];
@@ -320,7 +322,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "Загрузка…"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -526,6 +528,79 @@ async function orderView(id) {
     : h("button", { class: "b d", onclick: (e) => { if (confirm("Отменить заказ №" + o.number + "?")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/cancel"); route(); }); } }, "Отменить заказ"));
   card.append(acts);
   return [ph("Заказ поставщику №" + o.number, h("button", { class: "b", onclick: () => go("#orders") }, "Все заказы")), card];
+}
+
+// ---------- журнал ----------
+const ACTION = { create: "создал", post: "провёл", cancel: "отменил", receive: "принял перемещение", return: "оформил возврат по чеку", cancel_sale: "отменил чек",
+  post_held: "провёл отложенный чек", start: "начал", complete: "завершил", put_recipe: "изменил тех. карту", update: "изменил", import: "загрузил файл",
+  close_period: "закрыл период", closed: "закрыл", cancelled: "отменил" };
+const OBJ = { doc: "документ", item: "товар", count: "инвентаризацию", user: "сотрудника", company: "юрлицо", purchase_order: "заказ поставщику", payment: "оплату", file: "" };
+async function journalView(tab) {
+  tab = tab === "actions" && can("manager") ? "actions" : "moves";
+  const whs = await warehouses();
+  const weekAgo = (() => { const d = new Date(); d.setDate(d.getDate() - 7); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); })();
+  const from = h("input", { type: "date", value: weekAgo }), to = h("input", { type: "date", value: today() });
+  const bar = can("manager") ? h("div", { class: "seg", style: "margin-bottom:12px" }, h("button", { class: tab === "moves" ? "on" : "", onclick: () => go("#journal") }, "Движение товаров"),
+    h("button", { class: tab === "actions" ? "on" : "", onclick: () => go("#journal/actions") }, "Действия сотрудников")) : null;
+  const out = h("div", {}); let last = null;
+  if (tab === "moves") {
+    const wh = whSelect(whs, "", { all: "Все склады" });
+    const type = h("select", {}, h("option", { value: "" }, "Все операции"), Object.entries(DOC).map(([k, v]) => h("option", { value: k }, v)));
+    let item = null; const itemLbl = h("span", { class: "muted small" }, "все товары");
+    const clearItem = h("button", { class: "b s", hidden: true, onclick: () => { item = null; itemLbl.textContent = "все товары"; clearItem.hidden = true; load_(false); } }, "Все товары");
+    const params = () => { const q = new URLSearchParams({ limit: "100" });
+      if (wh.value) q.set("warehouse_id", wh.value); if (type.value) q.set("type", type.value); if (item) q.set("item", item.id);
+      if (from.value) q.set("from", dayStart(from.value)); if (to.value) q.set("to", dayEnd(to.value)); return q; };
+    async function load_(more) {
+      const q = params(); if (more && last) q.set("before", last);
+      const rows = await get("/api/wh/v1/moves?" + q);
+      if (!more) out.replaceChildren();
+      if (!rows.length && !more) return out.append(h("div", { class: "empty" }, "За этот период движений нет"));
+      last = rows.at(-1)?.move_id;
+      out.querySelector(".more")?.remove();
+      out.append(h("div", { class: "tw" }, h("table", {}, more ? null : h("tr", {}, h("th", {}, "Когда"), h("th", {}, "Операция"), h("th", {}, "Товар"), h("th", {}, "Склад"), h("th", { class: "n" }, "Количество"), ME.can_see_cost ? h("th", { class: "n" }, "Сумма") : null, h("th", {}, "Кто")),
+        rows.map((m) => { const plus = Number(m.qty) > 0;
+          return h("tr", {}, h("td", { class: "small" }, dt(m.moved_at)),
+            h("td", {}, h("a", { href: "#doc/" + m.doc_id }, (DOC[m.doc_type] || m.doc_type) + " №" + m.doc_number), m.reversal ? h("span", { class: "tag bad", style: "margin-left:6px" }, "отмена") : null,
+              h("div", { class: "muted small" }, [m.route, m.partner, m.reason, m.source && m.external_id ? m.source + " · " + m.external_id : null, m.lot_no && "партия " + m.lot_no].filter(Boolean).join(" · "))),
+            h("td", {}, h("a", { href: "#item/" + m.item_id }, m.name), h("div", { class: "muted small" }, m.code)), h("td", {}, m.warehouse),
+            h("td", { class: "n" }, h("span", { style: "color:var(--" + (plus ? "ok" : "bad") + ")" }, (plus ? "+" : "") + qty(m.qty) + " " + m.unit)),
+            ME.can_see_cost ? h("td", { class: "n" }, money(m.cost)) : null, h("td", { class: "small" }, m.user || (m.source ? "касса" : "—"))); }))));
+      if (rows.length === 100) out.append(h("div", { class: "actions more" }, h("button", { class: "b", onclick: (e) => guard(e.target, () => load_(true)) }, "Показать ещё")));
+    }
+    [wh, type, from, to].forEach((x) => x.addEventListener("change", () => guard(null, () => load_(false))));
+    await load_(false);
+    return [ph("Журнал движений", h("button", { class: "b", onclick: (e) => guard(e.target, () => { const q = params(); q.set("limit", "2000"); q.set("format", "xlsx"); return download("/api/wh/v1/moves?" + q); }) }, "Скачать Excel")), bar,
+      h("div", { class: "card" }, h("div", { class: "row" }, field("Склад", wh), field("Операция", type), field("С", from), field("По", to)),
+        h("div", { class: "row", style: "margin-top:10px;align-items:center" }, h("div", { style: "flex:1 1 260px" }, itemPicker((it) => { item = it; itemLbl.textContent = it.name; clearItem.hidden = false; guard(null, () => load_(false)); }, "Только один товар")), itemLbl, clearItem)),
+      h("div", { class: "card" }, h("p", { class: "muted small", style: "margin-top:0" }, "Каждая строка — изменение остатка: плюс пришло на склад, минус ушло. Перемещение даёт две строки: минус на складе-отправителе и плюс на складе-получателе после приёма."), out)];
+  }
+  const users = await get("/api/core/v1/users").catch(() => []);
+  const user = h("select", {}, h("option", { value: "" }, "Все сотрудники"), users.map((u) => h("option", { value: u.id }, u.name)));
+  const ot = h("select", {}, h("option", { value: "" }, "Всё"), Object.entries(OBJ).filter(([k]) => k !== "file").map(([k, v]) => h("option", { value: k }, v[0].toUpperCase() + v.slice(1))));
+  async function load_(more) {
+    const q = new URLSearchParams({ limit: "100" }); if (user.value) q.set("user_id", user.value); if (ot.value) q.set("object_type", ot.value);
+    if (from.value) q.set("from", dayStart(from.value)); if (to.value) q.set("to", dayEnd(to.value)); if (more && last) q.set("before", last);
+    const rows = await get("/api/core/v1/audit?" + q);
+    if (!more) out.replaceChildren();
+    if (!rows.length && !more) return out.append(h("div", { class: "empty" }, "За этот период действий нет"));
+    last = rows.at(-1)?.id; out.querySelector(".more")?.remove();
+    out.append(h("div", { class: "tw" }, h("table", {}, rows.map((a) => {
+      const what = a.object_type === "doc" ? [(DOC[a.doc_type] || "документ") + (a.doc_number ? " №" + a.doc_number : ""), a.object_id && "#doc/" + a.object_id]
+        : a.object_type === "item" ? ["товар «" + (a.item || "") + "»", a.object_id && "#item/" + a.object_id]
+        : a.object_type === "purchase_order" ? ["заказ поставщику №" + (a.order_number || ""), a.object_id && "#order/" + a.object_id]
+        : a.object_type === "payment" ? ["оплату " + (a.amount ? money(a.amount) : "") + (a.partner ? " · " + a.partner : ""), null]
+        : a.object_type === "user" ? ["сотрудника " + (a.name || "") + (a.new_role ? " (" + (ROLE[a.new_role] || a.new_role) + ")" : ""), null]
+        : a.object_type === "file" ? [a.file_name || "файл", null] : [OBJ[a.object_type] || a.object_type, a.object_type === "count" && a.object_id ? "#count/" + a.object_id : null];
+      return h("tr", {}, h("td", { class: "small", style: "white-space:nowrap" }, dt(a.at)), h("td", {}, h("b", {}, a.user || "—"), h("div", { class: "muted small" }, ROLE[a.role] || "")),
+        h("td", {}, (ACTION[a.action] || a.action) + " ", what[1] ? h("a", { href: what[1] }, what[0]) : what[0], a.partner && a.object_type !== "payment" ? h("span", { class: "muted small" }, " · " + a.partner) : null));
+    }))));
+    if (rows.length === 100) out.append(h("div", { class: "actions more" }, h("button", { class: "b", onclick: (e) => guard(e.target, () => load_(true)) }, "Показать ещё")));
+  }
+  [user, ot, from, to].forEach((x) => x.addEventListener("change", () => guard(null, () => load_(false))));
+  await load_(false);
+  return [ph("Журнал движений"), bar, h("div", { class: "card" }, h("div", { class: "row" }, can("owner") ? field("Сотрудник", user) : null, field("Что", ot), field("С", from), field("По", to))),
+    h("div", { class: "card" }, h("p", { class: "muted small", style: "margin-top:0" }, "Кто что создал, провёл и отменил. Записи нельзя изменить или удалить."), out)];
 }
 
 // ---------- поставщики и долги ----------

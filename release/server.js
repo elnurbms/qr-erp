@@ -2037,6 +2037,11 @@ var TITLES = {
   in: "\u041F\u0440\u0438\u0445\u043E\u0434",
   out: "\u0420\u0430\u0441\u0445\u043E\u0434",
   closing: "\u041A\u043E\u043D\u0435\u0446",
+  doc_status: "\u0421\u0442\u0430\u0442\u0443\u0441",
+  reversal: "\u041E\u0442\u043C\u0435\u043D\u0430",
+  route: "\u041C\u0430\u0440\u0448\u0440\u0443\u0442",
+  partner: "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A",
+  source: "\u041A\u0430\u0441\u0441\u0430",
   retail: "\u0420\u043E\u0437\u043D\u0438\u0447\u043D\u0430\u044F \u0441\u0443\u043C\u043C\u0430, \u20BC",
   sale_price: "\u0426\u0435\u043D\u0430 \u043F\u0440\u043E\u0434\u0430\u0436\u0438, \u20BC"
 };
@@ -3227,6 +3232,150 @@ async function cancelPayment(sql, ctx, id) {
   });
 }
 
+// src/wh/journal.ts
+var isUuid6 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var DOC_TYPES2 = [
+  "receipt",
+  "write_off",
+  "transfer",
+  "transfer_receive",
+  "return_to_supplier",
+  "surplus",
+  "opening",
+  "sale",
+  "sale_return",
+  "count_adjust"
+];
+function when(q, k) {
+  const v = q.get(k);
+  if (!v)
+    return null;
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime()))
+    throw new HttpError(400, "bad_date", `\u041D\u0435\u0432\u0435\u0440\u043D\u0430\u044F \u0434\u0430\u0442\u0430 ${k}`);
+  return d;
+}
+function cursor(q) {
+  const v = q.get("before");
+  if (v == null)
+    return null;
+  if (!/^\d{1,18}$/.test(v))
+    throw new HttpError(400, "bad_cursor", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u043A\u0443\u0440\u0441\u043E\u0440");
+  return v;
+}
+function limit(q, def, max) {
+  const n = Number(q.get("limit") ?? def);
+  if (!Number.isInteger(n) || n < 1 || n > max)
+    throw new HttpError(400, "bad_limit", `limit: \u043E\u0442 1 \u0434\u043E ${max}`);
+  return n;
+}
+async function moves(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const wid = q.get("warehouse_id");
+  if (wid && !await getWarehouse(sql, ctx.tenantId, wid))
+    throw new HttpError(404, "not_found", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  let itemId = null;
+  if (q.get("item")) {
+    const it = await resolveItem(sql, ctx.tenantId, q.get("item"));
+    if (!it)
+      throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+    itemId = it.id;
+  }
+  const type = q.get("type");
+  if (type && !DOC_TYPES2.includes(type))
+    throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
+  const from = when(q, "from"), to = when(q, "to"), before = cursor(q), lim = limit(q, 100, 2000);
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select m.id, m.moved_at, m.qty, m.cost, m.reverses is not null as reversal, m.item_id, i.code, i.name, i.base_uom,
+      w.name as warehouse, w.kind as warehouse_kind, d.id as doc_id, d.type, d.number, d.status, d.source, d.external_id,
+      wf.name as wh_from, wt.name as wh_to, p.name as partner, r.name as reason, u.name as user_name, b.lot_no
+    from wh.moves m join wh.docs d on d.id = m.doc_id join core.items i on i.id = m.item_id join wh.warehouses w on w.id = m.warehouse_id
+      left join wh.warehouses wf on wf.id = d.warehouse_from left join wh.warehouses wt on wt.id = d.warehouse_to
+      left join core.partners p on p.id = d.partner_id left join wh.reasons r on r.id = d.reason_id
+      left join core.users u on u.id = d.created_by left join wh.batches b on b.id = m.batch_id
+    where m.tenant_id = ${ctx.tenantId}
+      and (${wid}::uuid is null or m.warehouse_id = ${wid}::uuid)
+      and (${itemId}::uuid is null or m.item_id = ${itemId}::uuid)
+      and (${type}::text is null or d.type = ${type}::text)
+      and (${from}::timestamptz is null or m.moved_at >= ${from}::timestamptz)
+      and (${to}::timestamptz is null or m.moved_at <= ${to}::timestamptz)
+      and (${before}::bigint is null or m.id < ${before}::bigint)
+      and (${q.get("include_transit") === "1"} or w.kind <> 'transit')
+    order by m.id desc limit ${lim}`;
+  return rows.map((r) => ({
+    move_id: String(r.id),
+    moved_at: r.moved_at,
+    doc_type: r.type,
+    doc_number: Number(r.number),
+    doc_id: r.doc_id,
+    doc_status: r.status,
+    reversal: r.reversal,
+    warehouse: r.warehouse,
+    item_id: r.item_id,
+    code: r.code,
+    name: r.name,
+    unit: r.base_uom,
+    qty: r.qty,
+    ...seeCost ? { cost: Number(r.cost) } : {},
+    route: r.type === "transfer" || r.type === "transfer_receive" ? [r.wh_from, r.wh_to].filter(Boolean).join(" \u2192 ").replace("\u0412 \u043F\u0443\u0442\u0438", "\u0432 \u043F\u0443\u0442\u0438") : null,
+    partner: r.partner,
+    reason: r.reason,
+    user: r.user_name,
+    source: r.source === "manual" ? null : r.source,
+    external_id: r.external_id,
+    lot_no: r.lot_no
+  }));
+}
+var OBJECTS = ["doc", "item", "count", "user", "company", "purchase_order", "payment", "file"];
+async function actions(sql, ctx, q) {
+  requireRole(ctx, "manager");
+  const uid = q.get("user_id"), ot = q.get("object_type");
+  if (uid && !isUuid6(uid))
+    throw new HttpError(400, "bad_ref", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  if (ot && !OBJECTS.includes(ot))
+    throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u043E\u0431\u044A\u0435\u043A\u0442\u0430");
+  const from = when(q, "from"), to = when(q, "to"), before = cursor(q), lim = limit(q, 100, 1000);
+  const rows = await sql`
+    select a.id, a.at, a.action, a.object_type, a.object_id, u.name as user_name, u.role,
+      d.type as doc_type, d.number as doc_number, i.name as item_name, po.number as order_number, pp.name as partner,
+      ou.name as obj_user, a.after->>'type' as a_type, a.after->>'name' as a_name, a.after->>'role' as a_role, a.after->>'file_name' as a_file,
+      a.after->>'amount' as a_amount, a.before->>'status' as b_status
+    from core.audit_log a left join core.users u on u.id = a.user_id
+      left join wh.docs d on a.object_type = 'doc' and d.id = a.object_id
+      left join core.items i on a.object_type = 'item' and i.id = a.object_id
+      left join wh.purchase_orders po on a.object_type = 'purchase_order' and po.id = a.object_id
+      left join core.payments py on a.object_type = 'payment' and py.id = a.object_id
+      left join core.partners pp on pp.id = coalesce(py.partner_id, po.partner_id, d.partner_id)
+      left join core.users ou on a.object_type = 'user' and ou.id = a.object_id
+    where a.tenant_id = ${ctx.tenantId}
+      and (${uid}::uuid is null or a.user_id = ${uid}::uuid)
+      and (${ot}::text is null or a.object_type = ${ot}::text)
+      and (${from}::timestamptz is null or a.at >= ${from}::timestamptz)
+      and (${to}::timestamptz is null or a.at <= ${to}::timestamptz)
+      and (${before}::bigint is null or a.id < ${before}::bigint)
+    order by a.id desc limit ${lim}`;
+  return rows.map((r) => ({
+    id: String(r.id),
+    at: r.at,
+    user: r.user_name,
+    role: r.role,
+    action: r.action,
+    object_type: r.object_type,
+    object_id: r.object_id,
+    doc_type: r.doc_type ?? r.a_type,
+    doc_number: r.doc_number == null ? null : Number(r.doc_number),
+    order_number: r.order_number == null ? null : Number(r.order_number),
+    item: r.item_name ?? (r.object_type === "item" ? r.a_name : null),
+    partner: r.partner,
+    name: r.object_type === "user" ? r.obj_user ?? r.a_name : null,
+    new_role: r.a_role,
+    file_name: r.a_file,
+    amount: r.a_amount == null ? null : Number(r.a_amount),
+    before_status: r.b_status
+  }));
+}
+
 // src/ui/app.html
 var app_default = `<!doctype html>
 <html lang="ru">
@@ -3491,6 +3640,7 @@ const ICONS = {
   partners: "M16 11a4 4 0 1 0-8 0M3 21a9 9 0 0 1 18 0M12 7a3 3 0 1 0 0-.01",
   counts: "M9 3h6v3H9zM6 5h12v16H6zM9 11l2 2 4-4M9 17h6",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
+  journal: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   catalog: "M4 5h16M4 12h16M4 19h16",
   import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
   users: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 7a4 4 0 1 0 0 .01M21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
@@ -3506,6 +3656,7 @@ function icon(name) {
 const PAGES = [
   ["home", "\u0413\u043B\u0430\u0432\u043D\u0430\u044F", "cashier", "\u0420\u0430\u0431\u043E\u0442\u0430"], ["stock", "\u041E\u0441\u0442\u0430\u0442\u043A\u0438", "cashier"], ["items", "\u0422\u043E\u0432\u0430\u0440\u044B", "cashier"],
   ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["orders", "\u0417\u0430\u043A\u0430\u0437\u044B \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430\u043C", "storekeeper"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
+  ["journal", "\u0416\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", "cashier"],
   ["partners", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0438 \u0438 \u0434\u043E\u043B\u0433\u0438", "manager", "\u0414\u0435\u043D\u044C\u0433\u0438"], ["reports", "\u041E\u0442\u0447\u0451\u0442\u044B", "cashier", "\u0410\u043D\u0430\u043B\u0438\u0437"],
   ["catalog", "\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438", "storekeeper", "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438"], ["import", "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel", "manager"], ["users", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438", "owner"],
 ];
@@ -3550,7 +3701,7 @@ async function route() {
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026"));
   const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
-    orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    journal: journalView, orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
     counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
   try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
@@ -3756,6 +3907,79 @@ async function orderView(id) {
     : h("button", { class: "b d", onclick: (e) => { if (confirm("\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0430\u043A\u0430\u0437 \u2116" + o.number + "?")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/cancel"); route(); }); } }, "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0430\u043A\u0430\u0437"));
   card.append(acts);
   return [ph("\u0417\u0430\u043A\u0430\u0437 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443 \u2116" + o.number, h("button", { class: "b", onclick: () => go("#orders") }, "\u0412\u0441\u0435 \u0437\u0430\u043A\u0430\u0437\u044B")), card];
+}
+
+// ---------- \u0436\u0443\u0440\u043D\u0430\u043B ----------
+const ACTION = { create: "\u0441\u043E\u0437\u0434\u0430\u043B", post: "\u043F\u0440\u043E\u0432\u0451\u043B", cancel: "\u043E\u0442\u043C\u0435\u043D\u0438\u043B", receive: "\u043F\u0440\u0438\u043D\u044F\u043B \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435", return: "\u043E\u0444\u043E\u0440\u043C\u0438\u043B \u0432\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E \u0447\u0435\u043A\u0443", cancel_sale: "\u043E\u0442\u043C\u0435\u043D\u0438\u043B \u0447\u0435\u043A",
+  post_held: "\u043F\u0440\u043E\u0432\u0451\u043B \u043E\u0442\u043B\u043E\u0436\u0435\u043D\u043D\u044B\u0439 \u0447\u0435\u043A", start: "\u043D\u0430\u0447\u0430\u043B", complete: "\u0437\u0430\u0432\u0435\u0440\u0448\u0438\u043B", put_recipe: "\u0438\u0437\u043C\u0435\u043D\u0438\u043B \u0442\u0435\u0445. \u043A\u0430\u0440\u0442\u0443", update: "\u0438\u0437\u043C\u0435\u043D\u0438\u043B", import: "\u0437\u0430\u0433\u0440\u0443\u0437\u0438\u043B \u0444\u0430\u0439\u043B",
+  close_period: "\u0437\u0430\u043A\u0440\u044B\u043B \u043F\u0435\u0440\u0438\u043E\u0434", closed: "\u0437\u0430\u043A\u0440\u044B\u043B", cancelled: "\u043E\u0442\u043C\u0435\u043D\u0438\u043B" };
+const OBJ = { doc: "\u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442", item: "\u0442\u043E\u0432\u0430\u0440", count: "\u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044E", user: "\u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430", company: "\u044E\u0440\u043B\u0438\u0446\u043E", purchase_order: "\u0437\u0430\u043A\u0430\u0437 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443", payment: "\u043E\u043F\u043B\u0430\u0442\u0443", file: "" };
+async function journalView(tab) {
+  tab = tab === "actions" && can("manager") ? "actions" : "moves";
+  const whs = await warehouses();
+  const weekAgo = (() => { const d = new Date(); d.setDate(d.getDate() - 7); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); })();
+  const from = h("input", { type: "date", value: weekAgo }), to = h("input", { type: "date", value: today() });
+  const bar = can("manager") ? h("div", { class: "seg", style: "margin-bottom:12px" }, h("button", { class: tab === "moves" ? "on" : "", onclick: () => go("#journal") }, "\u0414\u0432\u0438\u0436\u0435\u043D\u0438\u0435 \u0442\u043E\u0432\u0430\u0440\u043E\u0432"),
+    h("button", { class: tab === "actions" ? "on" : "", onclick: () => go("#journal/actions") }, "\u0414\u0435\u0439\u0441\u0442\u0432\u0438\u044F \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u043E\u0432")) : null;
+  const out = h("div", {}); let last = null;
+  if (tab === "moves") {
+    const wh = whSelect(whs, "", { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" });
+    const type = h("select", {}, h("option", { value: "" }, "\u0412\u0441\u0435 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u0438"), Object.entries(DOC).map(([k, v]) => h("option", { value: k }, v)));
+    let item = null; const itemLbl = h("span", { class: "muted small" }, "\u0432\u0441\u0435 \u0442\u043E\u0432\u0430\u0440\u044B");
+    const clearItem = h("button", { class: "b s", hidden: true, onclick: () => { item = null; itemLbl.textContent = "\u0432\u0441\u0435 \u0442\u043E\u0432\u0430\u0440\u044B"; clearItem.hidden = true; load_(false); } }, "\u0412\u0441\u0435 \u0442\u043E\u0432\u0430\u0440\u044B");
+    const params = () => { const q = new URLSearchParams({ limit: "100" });
+      if (wh.value) q.set("warehouse_id", wh.value); if (type.value) q.set("type", type.value); if (item) q.set("item", item.id);
+      if (from.value) q.set("from", dayStart(from.value)); if (to.value) q.set("to", dayEnd(to.value)); return q; };
+    async function load_(more) {
+      const q = params(); if (more && last) q.set("before", last);
+      const rows = await get("/api/wh/v1/moves?" + q);
+      if (!more) out.replaceChildren();
+      if (!rows.length && !more) return out.append(h("div", { class: "empty" }, "\u0417\u0430 \u044D\u0442\u043E\u0442 \u043F\u0435\u0440\u0438\u043E\u0434 \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439 \u043D\u0435\u0442"));
+      last = rows.at(-1)?.move_id;
+      out.querySelector(".more")?.remove();
+      out.append(h("div", { class: "tw" }, h("table", {}, more ? null : h("tr", {}, h("th", {}, "\u041A\u043E\u0433\u0434\u0430"), h("th", {}, "\u041E\u043F\u0435\u0440\u0430\u0446\u0438\u044F"), h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", { class: "n" }, "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0443\u043C\u043C\u0430") : null, h("th", {}, "\u041A\u0442\u043E")),
+        rows.map((m) => { const plus = Number(m.qty) > 0;
+          return h("tr", {}, h("td", { class: "small" }, dt(m.moved_at)),
+            h("td", {}, h("a", { href: "#doc/" + m.doc_id }, (DOC[m.doc_type] || m.doc_type) + " \u2116" + m.doc_number), m.reversal ? h("span", { class: "tag bad", style: "margin-left:6px" }, "\u043E\u0442\u043C\u0435\u043D\u0430") : null,
+              h("div", { class: "muted small" }, [m.route, m.partner, m.reason, m.source && m.external_id ? m.source + " \xB7 " + m.external_id : null, m.lot_no && "\u043F\u0430\u0440\u0442\u0438\u044F " + m.lot_no].filter(Boolean).join(" \xB7 "))),
+            h("td", {}, h("a", { href: "#item/" + m.item_id }, m.name), h("div", { class: "muted small" }, m.code)), h("td", {}, m.warehouse),
+            h("td", { class: "n" }, h("span", { style: "color:var(--" + (plus ? "ok" : "bad") + ")" }, (plus ? "+" : "") + qty(m.qty) + " " + m.unit)),
+            ME.can_see_cost ? h("td", { class: "n" }, money(m.cost)) : null, h("td", { class: "small" }, m.user || (m.source ? "\u043A\u0430\u0441\u0441\u0430" : "\u2014"))); }))));
+      if (rows.length === 100) out.append(h("div", { class: "actions more" }, h("button", { class: "b", onclick: (e) => guard(e.target, () => load_(true)) }, "\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u0435\u0449\u0451")));
+    }
+    [wh, type, from, to].forEach((x) => x.addEventListener("change", () => guard(null, () => load_(false))));
+    await load_(false);
+    return [ph("\u0416\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", h("button", { class: "b", onclick: (e) => guard(e.target, () => { const q = params(); q.set("limit", "2000"); q.set("format", "xlsx"); return download("/api/wh/v1/moves?" + q); }) }, "\u0421\u043A\u0430\u0447\u0430\u0442\u044C Excel")), bar,
+      h("div", { class: "card" }, h("div", { class: "row" }, field("\u0421\u043A\u043B\u0430\u0434", wh), field("\u041E\u043F\u0435\u0440\u0430\u0446\u0438\u044F", type), field("\u0421", from), field("\u041F\u043E", to)),
+        h("div", { class: "row", style: "margin-top:10px;align-items:center" }, h("div", { style: "flex:1 1 260px" }, itemPicker((it) => { item = it; itemLbl.textContent = it.name; clearItem.hidden = false; guard(null, () => load_(false)); }, "\u0422\u043E\u043B\u044C\u043A\u043E \u043E\u0434\u0438\u043D \u0442\u043E\u0432\u0430\u0440")), itemLbl, clearItem)),
+      h("div", { class: "card" }, h("p", { class: "muted small", style: "margin-top:0" }, "\u041A\u0430\u0436\u0434\u0430\u044F \u0441\u0442\u0440\u043E\u043A\u0430 \u2014 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u043E\u0441\u0442\u0430\u0442\u043A\u0430: \u043F\u043B\u044E\u0441 \u043F\u0440\u0438\u0448\u043B\u043E \u043D\u0430 \u0441\u043A\u043B\u0430\u0434, \u043C\u0438\u043D\u0443\u0441 \u0443\u0448\u043B\u043E. \u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435 \u0434\u0430\u0451\u0442 \u0434\u0432\u0435 \u0441\u0442\u0440\u043E\u043A\u0438: \u043C\u0438\u043D\u0443\u0441 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u0435 \u0438 \u043F\u043B\u044E\u0441 \u043D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435-\u043F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u0435 \u043F\u043E\u0441\u043B\u0435 \u043F\u0440\u0438\u0451\u043C\u0430."), out)];
+  }
+  const users = await get("/api/core/v1/users").catch(() => []);
+  const user = h("select", {}, h("option", { value: "" }, "\u0412\u0441\u0435 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438"), users.map((u) => h("option", { value: u.id }, u.name)));
+  const ot = h("select", {}, h("option", { value: "" }, "\u0412\u0441\u0451"), Object.entries(OBJ).filter(([k]) => k !== "file").map(([k, v]) => h("option", { value: k }, v[0].toUpperCase() + v.slice(1))));
+  async function load_(more) {
+    const q = new URLSearchParams({ limit: "100" }); if (user.value) q.set("user_id", user.value); if (ot.value) q.set("object_type", ot.value);
+    if (from.value) q.set("from", dayStart(from.value)); if (to.value) q.set("to", dayEnd(to.value)); if (more && last) q.set("before", last);
+    const rows = await get("/api/core/v1/audit?" + q);
+    if (!more) out.replaceChildren();
+    if (!rows.length && !more) return out.append(h("div", { class: "empty" }, "\u0417\u0430 \u044D\u0442\u043E\u0442 \u043F\u0435\u0440\u0438\u043E\u0434 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0439 \u043D\u0435\u0442"));
+    last = rows.at(-1)?.id; out.querySelector(".more")?.remove();
+    out.append(h("div", { class: "tw" }, h("table", {}, rows.map((a) => {
+      const what = a.object_type === "doc" ? [(DOC[a.doc_type] || "\u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442") + (a.doc_number ? " \u2116" + a.doc_number : ""), a.object_id && "#doc/" + a.object_id]
+        : a.object_type === "item" ? ["\u0442\u043E\u0432\u0430\u0440 \xAB" + (a.item || "") + "\xBB", a.object_id && "#item/" + a.object_id]
+        : a.object_type === "purchase_order" ? ["\u0437\u0430\u043A\u0430\u0437 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443 \u2116" + (a.order_number || ""), a.object_id && "#order/" + a.object_id]
+        : a.object_type === "payment" ? ["\u043E\u043F\u043B\u0430\u0442\u0443 " + (a.amount ? money(a.amount) : "") + (a.partner ? " \xB7 " + a.partner : ""), null]
+        : a.object_type === "user" ? ["\u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430 " + (a.name || "") + (a.new_role ? " (" + (ROLE[a.new_role] || a.new_role) + ")" : ""), null]
+        : a.object_type === "file" ? [a.file_name || "\u0444\u0430\u0439\u043B", null] : [OBJ[a.object_type] || a.object_type, a.object_type === "count" && a.object_id ? "#count/" + a.object_id : null];
+      return h("tr", {}, h("td", { class: "small", style: "white-space:nowrap" }, dt(a.at)), h("td", {}, h("b", {}, a.user || "\u2014"), h("div", { class: "muted small" }, ROLE[a.role] || "")),
+        h("td", {}, (ACTION[a.action] || a.action) + " ", what[1] ? h("a", { href: what[1] }, what[0]) : what[0], a.partner && a.object_type !== "payment" ? h("span", { class: "muted small" }, " \xB7 " + a.partner) : null));
+    }))));
+    if (rows.length === 100) out.append(h("div", { class: "actions more" }, h("button", { class: "b", onclick: (e) => guard(e.target, () => load_(true)) }, "\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u0435\u0449\u0451")));
+  }
+  [user, ot, from, to].forEach((x) => x.addEventListener("change", () => guard(null, () => load_(false))));
+  await load_(false);
+  return [ph("\u0416\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439"), bar, h("div", { class: "card" }, h("div", { class: "row" }, can("owner") ? field("\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A", user) : null, field("\u0427\u0442\u043E", ot), field("\u0421", from), field("\u041F\u043E", to))),
+    h("div", { class: "card" }, h("p", { class: "muted small", style: "margin-top:0" }, "\u041A\u0442\u043E \u0447\u0442\u043E \u0441\u043E\u0437\u0434\u0430\u043B, \u043F\u0440\u043E\u0432\u0451\u043B \u0438 \u043E\u0442\u043C\u0435\u043D\u0438\u043B. \u0417\u0430\u043F\u0438\u0441\u0438 \u043D\u0435\u043B\u044C\u0437\u044F \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u0438\u043B\u0438 \u0443\u0434\u0430\u043B\u0438\u0442\u044C."), out)];
 }
 
 // ---------- \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0438 \u0438 \u0434\u043E\u043B\u0433\u0438 ----------
@@ -4298,6 +4522,32 @@ r("GET", "/api/core/v1/partner-balances", ({ sql, ctx }) => partnerBalances(sql,
 r("GET", "/api/core/v1/partners/:id/ledger", ({ sql, ctx, p }) => partnerLedger(sql, ctx, p[0]));
 r("POST", "/api/core/v1/payments", ({ sql, ctx, body }) => createPayment(sql, ctx, body), 201);
 r("POST", "/api/core/v1/payments/:id/cancel", ({ sql, ctx, p }) => cancelPayment(sql, ctx, p[0]));
+r("GET", `${W}/moves`, async ({ sql, ctx, q }) => {
+  const rows = await moves(sql, ctx, q);
+  const f = q.get("format") ?? "json";
+  if (f === "json")
+    return rows;
+  if (f !== "xlsx" && f !== "csv")
+    throw new HttpError(400, "bad_format", "format: json, xlsx \u0438\u043B\u0438 csv");
+  const RU = {
+    receipt: "\u041F\u0440\u0438\u0451\u043C\u043A\u0430",
+    write_off: "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435",
+    transfer: "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435",
+    transfer_receive: "\u041F\u0440\u0438\u0451\u043C \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u044F",
+    return_to_supplier: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443",
+    surplus: "\u0418\u0437\u043B\u0438\u0448\u043A\u0438",
+    opening: "\u041D\u0430\u0447\u0430\u043B\u044C\u043D\u044B\u0435 \u043E\u0441\u0442\u0430\u0442\u043A\u0438",
+    sale: "\u041F\u0440\u043E\u0434\u0430\u0436\u0430",
+    sale_return: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u043A\u0443\u043F\u0430\u0442\u0435\u043B\u044F",
+    count_adjust: "\u0418\u0442\u043E\u0433 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438",
+    posted: "\u043F\u0440\u043E\u0432\u0435\u0434\u0451\u043D",
+    cancelled: "\u043E\u0442\u043C\u0435\u043D\u0451\u043D",
+    draft: "\u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A",
+    held: "\u043E\u0442\u043B\u043E\u0436\u0435\u043D"
+  };
+  return exportRows("moves", rows.map(({ move_id, doc_id, item_id, ...r }) => ({ ...r, doc_type: RU[r.doc_type] ?? r.doc_type, doc_status: RU[r.doc_status] ?? r.doc_status, reversal: r.reversal ? "\u0434\u0430" : "" })), f);
+});
+r("GET", "/api/core/v1/audit", ({ sql, ctx, q }) => actions(sql, ctx, q));
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
 var XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -4498,6 +4748,8 @@ async function runSmoke(BASE, TOKEN, log = console.log) {
   check("\u0437\u0430\u043A\u0430\u0437 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443 \u043F\u0440\u0438\u043D\u044F\u0442 \u0447\u0430\u0441\u0442\u0438\u0447\u043D\u043E", [got.state, await stockOf(wh.id, `keg-${s}`)], ["partial", { qty: "33.480", cost: 10044 }]);
   const dash = await ok("GET", `${W}/dashboard?warehouse_id=${wh.id}`);
   check("\u0433\u043B\u0430\u0432\u043D\u0430\u044F \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0430", [dash.days.length, dash.tiles.open_orders], [14, 1]);
+  const mv = await ok("GET", `${W}/moves?warehouse_id=${wh.id}&limit=1`);
+  check("\u0436\u0443\u0440\u043D\u0430\u043B \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u0439", [mv.length, mv[0]?.doc_type], [1, "receipt"]);
   return fails;
 }
 
