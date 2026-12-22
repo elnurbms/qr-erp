@@ -328,6 +328,61 @@ test("техника: приёмка с серийными номерами, с�
   expect(await stock(sql, w.wh.id, "mower")).toEqual({ qty: "0.000", cost: 0 });
 });
 
+test("ремонт и ТО: заявка из карточки, подрядчик, запчасти, закрытие, долг; график ТО", async () => {
+  await w.api.ok("POST", "/api/core/v1/items", { code: "pump", name: "Насос садовый", kind: "goods", base_uom: "pcs", track_units: true });
+  await w.api.ok("POST", "/api/core/v1/items", { code: "seal", name: "Сальник насоса", kind: "consumable", base_uom: "pcs" });
+  const service = await w.api.ok("POST", "/api/core/v1/partners", { name: "Сервис насосов", kind: "supplier" });
+  const d = await w.api.ok("POST", "/api/wh/v1/docs", { type: "receipt", warehouse_to: w.wh.id, partner_id: w.sup.id,
+    lines: [{ item: "pump", qty: 1, price: 30000, units: [{ serial_no: "PM-1" }] }, { item: "seal", qty: 5, price: 200 }] });
+  await w.api.ok("POST", `/api/wh/v1/docs/${d.id}/post`);
+  const [u] = await w.api.ok("GET", "/api/wh/v1/units?q=PM-1");
+  const p = await open(w.t.token);
+  await p.go("#unit/" + u.inv_no);
+  await p.click("Заявка на ремонт");
+  expect(await p.waitText("Новая заявка")).toBe(true);
+  await p.set(p.field("Описание"), "Не качает воду");
+  await p.click("Создать заявку");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Отдать в работу")).toBe(true);
+  expect(p.text()).toContain("Требует ремонта");
+  await p.set(p.field("Кто чинит"), "contractor");
+  await p.set(p.field("Подрядчик"), service.id);
+  await p.click("Отдать в работу");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("В работе с")).toBe(true);
+  await p.set(p.field("Со склада"), w.wh.id);
+  await p.pick("seal");
+  await p.click("Списать запчасти");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Сальник насоса")).toBe(true);
+  await p.set(p.field("Что сделано"), "Заменили сальник");
+  await p.set(p.field("Стоимость работы, ₼"), "25");
+  await p.click("Закрыть заявку");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Выполнена")).toBe(true);
+  expect(p.text()).toContain("27,00 ₼"); // 25 работа + 2 запчасть
+  await p.go("#partner/" + service.id);
+  expect(await p.waitText("Работа по заявке")).toBe(true);
+  expect(p.text()).toContain("25,00 ₼");
+  await p.go("#repairs");
+  expect(p.text()).toContain("Заявок нет"); // открытых не осталось
+  await p.go("#repairs/plans");
+  await p.pick("pump");
+  await p.set(p.field("Вид работ"), "Чистка фильтра");
+  await p.set(p.field("Каждые, дней"), "30");
+  await p.set(p.field("Предупредить за, дней"), "40");
+  await p.click("Добавить график");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("каждые 30 дн.")).toBe(true);
+  await p.go("#repairs/due");
+  expect(await p.waitText("Чистка фильтра")).toBe(true);
+  await p.click("Заявка на ТО");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("ТО №")).toBe(true);
+  await p.go("#repairs/stats");
+  expect(await p.waitText("Насос садовый")).toBe(true);
+});
+
 test("выход забывает токен", async () => {
   const p = await open(w.t.token);
   const a = [...p.doc.querySelectorAll("a")].find((x: any) => x.textContent === "Выйти") as any;

@@ -100,5 +100,18 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   check("единица техники: приёмка, ремонт, списание", [unit.condition, wo.status, back.condition, back.events.map((e: any) => e.kind), await stockOf(wh.id, `tool-${s}`)],
     ["new", 201, "written_off", ["written_off", "condition", "created"], { qty: "0.000", cost: 0 }]);
 
+  const rd = await ok("POST", `${W}/docs`, { type: "receipt", warehouse_to: wh.id, partner_id: sup.id, lines: [{ item: `tool-${s}`, qty: 1, price: 250, units: [{ serial_no: `SN2-${s}` }] }] });
+  await ok("POST", `${W}/docs/${rd.id}/post`);
+  const [u2] = await ok("GET", `${W}/units?q=SN2-${s}`);
+  const rep = await ok("POST", `${W}/repairs`, { unit: u2.id, problem: "самопроверка ремонта" });
+  const cond1 = (await ok("GET", `${W}/units/${u2.id}`)).condition;
+  await ok("POST", `${W}/repairs/${rep.id}/start`, { performer: "own" });
+  await ok("POST", `${W}/repairs/${rep.id}/finish`, { result: "проверено", condition: "used" });
+  const plan = await ok("POST", `${W}/maintenance/plans`, { item: `tool-${s}`, name: "Smoke ТО", every_days: 1, warn_days: 5 });
+  const due = await ok("GET", `${W}/maintenance/due`);
+  await ok("PATCH", `${W}/maintenance/plans/${plan.id}`, { active: false });
+  check("ремонт и ТО: заявка, закрытие, кому пора на ТО", [cond1, (await ok("GET", `${W}/units/${u2.id}`)).condition, (await ok("GET", `${W}/repairs/${rep.id}`)).status,
+    due.some((d: any) => d.unit_id === u2.id && d.plan === "Smoke ТО")], ["needs_repair", "used", "done", true]);
+
   return fails;
 }

@@ -5,6 +5,7 @@ import { canSeeCost, requireRole, type Ctx } from "../core/auth";
 import { HttpError, fromMilli, mulDiv, toMilli } from "../qty";
 import { createDraft, postDoc, resolveItem, getWarehouse } from "./docs";
 import { unitSummary } from "./units";
+import { dashboardCounts } from "./repairs";
 
 const isUuid = (s: unknown) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
 const TZ = process.env.ERP_TZ ?? "Asia/Baku";
@@ -169,6 +170,7 @@ export async function dashboard(sql: Sql, ctx: Ctx, q: URLSearchParams) {
       drafts: n(t.drafts), held_sales: n(t.held_sales), in_transit: n(t.in_transit), open_counts: n(t.open_counts),
       open_orders: n(t.open_orders), unmatched_7d: n(t.unmatched_7d), stock_retail: n(t.stock_retail),
       ...(seeCost ? { stock_cost: n(t.stock_cost) } : {}), ...(seeMoney ? { supplier_debt: n(debt.d) } : {}),
+      ...(await dashboardCounts(sql, ctx, wid)),
     },
     days: days.map((d: any) => ({ day: dateOnly(d.day), checks: n(d.checks),
       ...(seeCost ? { received: n(d.received), sold_cost: n(d.sold_cost), written_off: n(d.written_off) } : {}),
@@ -338,13 +340,15 @@ function partnerTotals(sql: Sql, tenantId: string) {
           and m.reverses is null and m.warehouse_id = d.warehouse_from), 0) as returned,
       coalesce((select sum(case when y.direction = 'out' then y.amount else -y.amount end) from core.payments y
         where y.tenant_id = ${tenantId} and y.partner_id = p.id and y.cancelled_at is null), 0) as paid,
+      coalesce((select sum(r.labor_cost) from wh.repairs r where r.tenant_id = ${tenantId} and r.partner_id = p.id and r.status = 'done'), 0) as services,
       coalesce((select sum(round(l.price * l.qty)) from wh.doc_lines l join wh.docs d on d.id = l.doc_id
         where d.tenant_id = ${tenantId} and d.partner_id = p.id and d.type = 'receipt' and d.status = 'posted'), 0)
       - coalesce((select -sum(m.cost) from wh.moves m join wh.docs d on d.id = m.doc_id
         where d.tenant_id = ${tenantId} and d.partner_id = p.id and d.type = 'return_to_supplier' and d.status = 'posted'
           and m.reverses is null and m.warehouse_id = d.warehouse_from), 0)
       - coalesce((select sum(case when y.direction = 'out' then y.amount else -y.amount end) from core.payments y
-        where y.tenant_id = ${tenantId} and y.partner_id = p.id and y.cancelled_at is null), 0) as debt
+        where y.tenant_id = ${tenantId} and y.partner_id = p.id and y.cancelled_at is null), 0)
+      + coalesce((select sum(r.labor_cost) from wh.repairs r where r.tenant_id = ${tenantId} and r.partner_id = p.id and r.status = 'done'), 0) as debt
     from core.partners p where p.tenant_id = ${tenantId}`;
 }
 
@@ -355,7 +359,7 @@ export async function partnerBalances(sql: Sql, ctx: Ctx) {
       (select count(*) from wh.purchase_orders o where o.partner_id = x.id and o.status = 'open') as open_orders
     from (${partnerTotals(sql, ctx.tenantId)}) x order by x.debt desc, x.name`;
   return rows.map((r: any) => ({ id: r.id, name: r.name, voen: r.voen, kind: r.kind, purchased: Number(r.purchased), returned: Number(r.returned),
-    paid: Number(r.paid), debt: Number(r.debt), last_doc: r.last_doc, open_orders: Number(r.open_orders) }));
+    services: Number(r.services), paid: Number(r.paid), debt: Number(r.debt), last_doc: r.last_doc, open_orders: Number(r.open_orders) }));
 }
 
 export async function partnerLedger(sql: Sql, ctx: Ctx, id: string) {
@@ -373,13 +377,15 @@ export async function partnerLedger(sql: Sql, ctx: Ctx, id: string) {
         -(select -sum(m.cost) from wh.moves m where m.doc_id = d.id and m.reverses is null and m.warehouse_id = d.warehouse_from)
       from wh.docs d where d.tenant_id = ${ctx.tenantId} and d.partner_id = ${id} and d.type = 'return_to_supplier' and d.status = 'posted'
       union all
+      select 'repair', r.id, r.number, r.finished_at, (select u.inv_no from wh.units u where u.id = r.unit_id) || ': ' || coalesce(r.result, r.problem), r.labor_cost
+      from wh.repairs r where r.tenant_id = ${ctx.tenantId} and r.partner_id = ${id} and r.status = 'done' and r.labor_cost > 0      union all
       select 'payment', y.id, null, y.paid_at, coalesce(y.note, y.method),
         -(case when y.direction = 'out' then y.amount else -y.amount end)
       from core.payments y where y.tenant_id = ${ctx.tenantId} and y.partner_id = ${id} and y.cancelled_at is null
     ) e order by e.at, e.number nulls last limit 1000`;
   let bal = 0;
   return {
-    partner: { id: p.id, name: p.name, voen: p.voen, purchased: Number(p.purchased), returned: Number(p.returned), paid: Number(p.paid), debt: Number(p.debt) },
+    partner: { id: p.id, name: p.name, voen: p.voen, purchased: Number(p.purchased), returned: Number(p.returned), services: Number(p.services), paid: Number(p.paid), debt: Number(p.debt) },
     entries: rows.map((r: any) => { bal += Number(r.amount ?? 0);
       return { kind: r.kind, id: r.id, number: r.number == null ? null : Number(r.number), at: r.at, note: r.note, amount: Number(r.amount ?? 0), balance: bal }; }),
   };

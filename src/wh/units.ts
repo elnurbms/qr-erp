@@ -50,6 +50,10 @@ export async function checkDraftUnits(tx: Sql, ctx: Ctx, type: string, item: { i
       if (!u || u.item_id !== item.id) throw new HttpError(400, "unknown_unit", `Единица не найдена: ${ref}`);
       if (!ACTIVE.includes(u.condition)) throw new HttpError(409, "unit_gone", `${u.inv_no} уже списана или возвращена`);
       if (u.warehouse_id !== warehouseFrom) throw new HttpError(409, "unit_elsewhere", `${u.inv_no} не на этом складе`);
+      if (type !== "transfer") {
+        const [r] = await tx`select number from wh.repairs where unit_id = ${u.id} and status in ('open','in_work')`;
+        if (r) throw new HttpError(409, "repair_open", `${u.inv_no}: открыта заявка на ремонт №${r.number}, сначала закройте или отмените её`);
+      }
       if (ids.includes(u.id)) throw new HttpError(400, "duplicate_unit", `${u.inv_no} выбрана дважды`);
       ids.push(u.id);
     }
@@ -209,7 +213,9 @@ export async function getUnit(sql: Sql, ctx: Ctx, ref: string) {
   requireRole(ctx, "cashier");
   const u0 = await findUnit(sql, ctx.tenantId, ref);
   if (!u0 || u0.condition === "voided") throw new HttpError(404, "not_found", "Единица не найдена");
-  const [u] = await sql`select u.*, i.code, i.name, i.base_uom, w.name as warehouse, w.kind as warehouse_kind
+  const [u] = await sql`select u.*, i.code, i.name, i.base_uom, i.meter_unit, w.name as warehouse, w.kind as warehouse_kind,
+      (select r.id from wh.repairs r where r.unit_id = u.id and r.status in ('open','in_work')) as open_repair_id,
+      (select r.number from wh.repairs r where r.unit_id = u.id and r.status in ('open','in_work')) as open_repair_number
     from wh.units u join core.items i on i.id = u.item_id left join wh.warehouses w on w.id = u.warehouse_id where u.id = ${u0.id}`;
   const events = await sql`
     select e.id, e.at, e.kind, e.doc_id, d.type as doc_type, d.number as doc_number, e.from_condition, e.to_condition,
@@ -223,6 +229,8 @@ export async function getUnit(sql: Sql, ctx: Ctx, ref: string) {
     warehouse_id: u.warehouse_id, warehouse: u.warehouse, in_transit: u.warehouse_kind === "transit", photo: u.photo, note: u.note,
     warranty_until: u.warranty_until instanceof Date ? u.warranty_until.toISOString().slice(0, 10) : u.warranty_until,
     attrs: typeof u.attrs === "string" ? JSON.parse(u.attrs) : u.attrs, created_at: u.created_at,
+    meter: u.meter == null ? null : Number(u.meter), meter_unit: u.meter_unit,
+    open_repair: u.open_repair_id ? { id: u.open_repair_id, number: Number(u.open_repair_number) } : null,
     ...(seeCost ? { cost: u.cost == null ? null : Number(u.cost) } : {}),
     events: events.map((e: any) => ({ id: String(e.id), at: e.at, kind: e.kind, doc_id: e.doc_id, doc_type: e.doc_type,
       doc_number: e.doc_number == null ? null : Number(e.doc_number), from_condition: e.from_condition, to_condition: e.to_condition,

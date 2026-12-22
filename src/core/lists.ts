@@ -32,6 +32,12 @@ export async function partners(sql: Sql, ctx: Ctx) {
   return sql`select id, name, voen, kind from core.partners where tenant_id = ${ctx.tenantId} order by name`;
 }
 
+/** Сотрудники для выбора мастера в заявке на ремонт: только имя */
+export async function staff(sql: Sql, ctx: Ctx) {
+  requireRole(ctx, "storekeeper");
+  return sql`select id, name from core.users where tenant_id = ${ctx.tenantId} and role <> 'device' order by name`;
+}
+
 export async function users(sql: Sql, ctx: Ctx) {
   requireRole(ctx, "owner");
   return sql`select id, name, role from core.users where tenant_id = ${ctx.tenantId} order by name`;
