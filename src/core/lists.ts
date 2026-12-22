@@ -60,14 +60,14 @@ export async function items(sql: Sql, ctx: Ctx, q: URLSearchParams) {
       coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
         from core.item_packs p where p.item_id = i.id), '[]') as packs,
       coalesce((select json_agg(b.code order by b.code) from core.barcodes b where b.item_id = i.id), '[]') as barcodes,
-      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe
+      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe, i.sale_price, i.photo is not null as has_photo
     from core.items i left join wh.item_settings s on s.item_id = i.id
     where i.tenant_id = ${ctx.tenantId}
       and (${term} = '' or i.code ilike ${like} or i.name ilike ${like}
         or exists (select 1 from core.barcodes b where b.item_id = i.id and b.code = ${term}))
       and (${q.get("kind")}::text is null or i.kind = ${q.get("kind")}::text)
     order by i.name limit ${limitOf(q, 200, 1000)}`;
-  return rows.map((r: any) => ({ ...r, packs: typeof r.packs === "string" ? JSON.parse(r.packs) : r.packs,
+  return rows.map((r: any) => ({ ...r, sale_price: r.sale_price === null ? null : Number(r.sale_price), packs: typeof r.packs === "string" ? JSON.parse(r.packs) : r.packs,
     barcodes: typeof r.barcodes === "string" ? JSON.parse(r.barcodes) : r.barcodes }));
 }
 

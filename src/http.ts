@@ -9,6 +9,7 @@ import * as catalog from "./wh/catalog";
 import * as reports from "./wh/reports";
 import { importFile, importTemplate } from "./core/importer";
 import * as lists from "./core/lists";
+import * as pur from "./wh/purchasing";
 import appHtmlRaw from "./ui/app.html" with { type: "text" };
 const appHtml = appHtmlRaw as unknown as string;
 import { writeCsv, writeXlsx } from "./core/xlsx";
@@ -73,6 +74,21 @@ r("GET", `${W}/docs`, ({ sql, ctx, q }) => lists.docList(sql, ctx, q));
 r("GET", `${W}/docs/:id`, ({ sql, ctx, p }) => lists.docGet(sql, ctx, p[0]));
 r("GET", `${W}/counts`, ({ sql, ctx, q }) => lists.countList(sql, ctx, q));
 r("GET", `${W}/reports-meta`, async () => ({ titles: reports.TITLES, money: [...reports.MONEY] }));
+
+// карточка товара, главная, заказы, оплаты
+r("GET", "/api/core/v1/items/:id", ({ sql, ctx, p }) => pur.itemDetail(sql, ctx, p[0]));
+r("PATCH", "/api/core/v1/items/:id", ({ sql, ctx, body, p }) => pur.updateItem(sql, ctx, p[0], body));
+r("GET", `${W}/dashboard`, ({ sql, ctx, q }) => pur.dashboard(sql, ctx, q));
+r("POST", `${W}/purchase-orders`, ({ sql, ctx, body }) => pur.createOrder(sql, ctx, body), 201);
+r("GET", `${W}/purchase-orders`, ({ sql, ctx, q }) => pur.listOrders(sql, ctx, q));
+r("GET", `${W}/purchase-orders/:id`, ({ sql, ctx, p }) => pur.getOrder(sql, ctx, p[0]));
+r("POST", `${W}/purchase-orders/:id/receive`, ({ sql, ctx, body, p }) => pur.receiveOrder(sql, ctx, p[0], body), 201);
+r("POST", `${W}/purchase-orders/:id/close`, ({ sql, ctx, p }) => pur.setOrderStatus(sql, ctx, p[0], "closed"));
+r("POST", `${W}/purchase-orders/:id/cancel`, ({ sql, ctx, p }) => pur.setOrderStatus(sql, ctx, p[0], "cancelled"));
+r("GET", "/api/core/v1/partner-balances", ({ sql, ctx }) => pur.partnerBalances(sql, ctx));
+r("GET", "/api/core/v1/partners/:id/ledger", ({ sql, ctx, p }) => pur.partnerLedger(sql, ctx, p[0]));
+r("POST", "/api/core/v1/payments", ({ sql, ctx, body }) => pur.createPayment(sql, ctx, body), 201);
+r("POST", "/api/core/v1/payments/:id/cancel", ({ sql, ctx, p }) => pur.cancelPayment(sql, ctx, p[0]));
 
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));

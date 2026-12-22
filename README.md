@@ -61,6 +61,14 @@ bunx tsc -p .
 Списки для экранов: `GET /api/core/v1/me, companies, locations, partners, users, items?q=, items/{id}/recipe`,
 `GET /api/wh/v1/warehouses, reasons, stock-rules, docs?type&status&warehouse_id&before, docs/{id}, counts, reports-meta`.
 
+## Закупки и деньги
+
+- Цена продажи и фото товара: `PATCH /api/core/v1/items/{id}` (sale_price в гяпиках, photo — data:image до 300 КБ), карточка `GET /api/core/v1/items/{id}`.
+- Остатки отдают `retail` — сумму по цене продажи. Главная: `GET /api/wh/v1/dashboard?warehouse_id`.
+- Заказы поставщикам: `POST/GET /api/wh/v1/purchase-orders`, `GET …/{id}`, `POST …/{id}/receive` (частями, можно с другой ценой), `…/close`, `…/cancel`.
+- Долги: `GET /api/core/v1/partner-balances`, `GET /api/core/v1/partners/{id}/ledger`; оплаты `POST /api/core/v1/payments`, `POST …/payments/{id}/cancel`.
+  Долг = приёмки по цене − возвраты по себестоимости − оплаты.
+
 ## Сборка для Railway Function
 
 ```

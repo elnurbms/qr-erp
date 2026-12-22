@@ -3,11 +3,13 @@ import { connect, type Sql } from "./db";
 import m001 from "../migrations/001_core.sql" with { type: "text" };
 import m002 from "../migrations/002_wh.sql" with { type: "text" };
 import m003 from "../migrations/003_reports.sql" with { type: "text" };
+import m004 from "../migrations/004_purchasing.sql" with { type: "text" };
 
 export const MIGRATIONS: [string, string][] = [
   ["001_core.sql", m001],
   ["002_wh.sql", m002],
   ["003_reports.sql", m003],
+  ["004_purchasing.sql", m004],
 ];
 
 export async function migrate(sql: Sql) {

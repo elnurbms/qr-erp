@@ -2,7 +2,7 @@
 import { inTx, type Sql } from "../db";
 import { audit } from "../core/events";
 import { canSeeCost, requireRole, type Ctx } from "../core/auth";
-import { HttpError, fromMilli, toMilli } from "../qty";
+import { HttpError, fromMilli, mulDiv, toMilli } from "../qty";
 import { getWarehouse, resolveItem } from "./docs";
 
 export interface RecipeIn {
@@ -88,7 +88,7 @@ export async function getStock(sql: Sql, ctx: Ctx, q: URLSearchParams) {
                                     ...(showCost ? { cost: Number(r.cost) } : {}) }));
   }
   const rows = await sql`
-    select b.warehouse_id, b.item_id, i.code, b.qty, b.cost
+    select b.warehouse_id, b.item_id, i.code, b.qty, b.cost, i.sale_price
     from wh.balances b join core.items i on i.id = b.item_id
     where b.tenant_id = ${ctx.tenantId}
       and (${wid}::uuid is null or b.warehouse_id = ${wid}::uuid) and (${itemId}::uuid is null or b.item_id = ${itemId}::uuid)
@@ -98,7 +98,8 @@ export async function getStock(sql: Sql, ctx: Ctx, q: URLSearchParams) {
               and m.created_at > ${q.get("changed_since")}::timestamptz))
     order by i.code`;
   return rows.map((r: any) => ({ warehouse_id: r.warehouse_id, item_id: r.item_id, code: r.code, qty: r.qty,
-                                  ...(showCost ? { cost: Number(r.cost) } : {}) }));
+                                  ...(showCost ? { cost: Number(r.cost) } : {}),
+                                  ...(r.sale_price === null ? {} : { retail: mulDiv(Number(r.sale_price), toMilli(r.qty), 1000) }) }));
 }
 
 function ean13ok(code: string) {

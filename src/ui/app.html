@@ -6,18 +6,61 @@
 <meta name="robots" content="noindex">
 <title>Склад QR ERP</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--text:#1d2129;--muted:#6b7280;--line:#e5e7eb;--accent:#1f6feb;--accent2:#e8f0fe;--ok:#15803d;--okbg:#e7f6ec;--bad:#b42318;--badbg:#fdecea;--warn:#a15c07;--warnbg:#fff4e0;--r:10px}
-@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1e24;--text:#e6e8eb;--muted:#9aa3ae;--line:#2b313a;--accent:#5b9bff;--accent2:#1d2a40;--ok:#4ade80;--okbg:#14301f;--bad:#ff8a80;--badbg:#3a1a18;--warn:#fbbf24;--warnbg:#3a2a0c}}
+:root{--side:#16202e;--sidetext:#dbe2ec;--bg:#f4f6f9;--card:#fff;--text:#1d2129;--muted:#6b7280;--line:#e5e7eb;--accent:#1f6feb;--accent2:#e8f0fe;--ok:#15803d;--okbg:#e7f6ec;--bad:#b42318;--badbg:#fdecea;--warn:#a15c07;--warnbg:#fff4e0;--r:10px}
+@media (prefers-color-scheme:dark){:root{--side:#0b0f14;--bg:#111418;--card:#1a1e24;--text:#e6e8eb;--muted:#9aa3ae;--line:#2b313a;--accent:#5b9bff;--accent2:#1d2a40;--ok:#4ade80;--okbg:#14301f;--bad:#ff8a80;--badbg:#3a1a18;--warn:#fbbf24;--warnbg:#3a2a0c}}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
-header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 14px calc(0px);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-header .brand{font-weight:600}
-header .who{margin-left:auto;color:var(--muted);font-size:13px}
-nav{display:flex;gap:4px;overflow-x:auto;width:100%;padding-bottom:6px;scrollbar-width:none}
-nav::-webkit-scrollbar{display:none}
-nav button{border:0;background:none;color:var(--muted);padding:7px 11px;border-radius:999px;white-space:nowrap;font-size:14px;cursor:pointer}
-nav button.on{background:var(--accent2);color:var(--accent);font-weight:600}
-main{max-width:1100px;margin:0 auto;padding:14px 12px 80px}
+.shell{display:grid;grid-template-columns:232px 1fr;min-height:100vh}
+aside{background:var(--side);color:var(--sidetext);position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;padding:14px 10px}
+aside .brand{font-weight:700;font-size:16px;padding:6px 10px 2px;color:#fff}
+aside .tenant{font-size:12px;opacity:.7;padding:0 10px 14px}
+aside nav{display:flex;flex-direction:column;gap:2px}
+aside nav .grp{font-size:11px;text-transform:uppercase;letter-spacing:.06em;opacity:.5;padding:14px 10px 4px}
+aside nav button{display:flex;align-items:center;gap:10px;border:0;background:none;color:inherit;padding:9px 10px;border-radius:8px;font:inherit;font-size:14px;text-align:left;cursor:pointer;width:100%}
+aside nav button svg{width:18px;height:18px;flex:none;opacity:.85}
+aside nav button:hover{background:rgba(255,255,255,.07)}
+aside nav button.on{background:var(--accent);color:#fff}
+aside nav button .cnt{margin-left:auto;background:rgba(255,255,255,.18);border-radius:999px;font-size:11px;padding:1px 7px}
+aside .me{margin-top:auto;padding:12px 10px 0;border-top:1px solid rgba(255,255,255,.1);font-size:13px}
+aside .me a{color:inherit;opacity:.75}
+.top{display:none}
+main{padding:20px 22px 80px;max-width:1240px;width:100%;margin:0 auto}
+.ph{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.ph h1{margin:0}.ph .sp{flex:1}
+@media (max-width:900px){
+  .shell{display:block}
+  aside{position:fixed;left:0;top:0;bottom:0;width:260px;z-index:30;transform:translateX(-100%);transition:transform .2s}
+  aside.open{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.35)}
+  .top{display:flex;position:sticky;top:0;z-index:10;align-items:center;gap:10px;background:var(--card);border-bottom:1px solid var(--line);padding:10px 12px}
+  .top button{border:0;background:none;font-size:22px;line-height:1;color:var(--text);padding:4px 6px;cursor:pointer}
+  .top b{font-size:15px}
+  main{padding:14px 12px 80px}
+}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-bottom:12px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;cursor:default}
+.tile.link{cursor:pointer}.tile.link:hover{border-color:var(--accent)}
+.tile .l{font-size:12px;color:var(--muted)}.tile .v{font-size:22px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums}
+.tile.warn .v{color:var(--warn)}.tile.bad .v{color:var(--bad)}.tile.ok .v{color:var(--ok)}
+.grid2{display:grid;grid-template-columns:2fr 1fr;gap:12px}
+@media (max-width:900px){.grid2{grid-template-columns:1fr}}
+.chart svg{width:100%;height:220px;display:block}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
+.icard{background:var(--card);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;cursor:pointer;display:flex;flex-direction:column}
+.icard:hover{border-color:var(--accent)}
+.icard .ph2{aspect-ratio:4/3;background:var(--bg);display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:32px;font-weight:600;overflow:hidden}
+.icard .ph2 img{width:100%;height:100%;object-fit:cover}
+.icard .b2{padding:10px 12px}.icard .nm{font-weight:550;line-height:1.3}
+.icard .pr{display:flex;justify-content:space-between;margin-top:6px;font-size:13px}
+.photo{width:100%;max-width:320px;aspect-ratio:4/3;border-radius:var(--r);background:var(--bg);display:flex;align-items:center;justify-content:center;overflow:hidden;color:var(--muted);font-size:48px;font-weight:600}
+.photo img{width:100%;height:100%;object-fit:cover}
+.split{display:grid;grid-template-columns:320px 1fr;gap:16px}
+@media (max-width:760px){.split{grid-template-columns:1fr}}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;background:var(--card);color:var(--muted);padding:7px 12px;font:inherit;font-size:13px;cursor:pointer}
+.seg button.on{background:var(--accent2);color:var(--accent);font-weight:600}
+.bar{height:6px;background:var(--line);border-radius:999px;overflow:hidden;min-width:60px}.bar i{display:block;height:100%;background:var(--ok)}
 h1{font-size:20px;margin:4px 0 12px}
 h2{font-size:16px;margin:18px 0 8px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px}
@@ -148,6 +191,9 @@ const dayEnd = (d) => new Date(d + "T23:59:59.999").toISOString();
 async function load(key, path, force) { if (force || !cache[key]) cache[key] = await get(path); return cache[key]; }
 const warehouses = (f) => load("wh", "/api/wh/v1/warehouses", f);
 function whSelect(list, value, opts = {}) {
+  const sel = whSelect0(list, value, opts); if (value && list.some((w) => w.id === value)) sel.value = value; return sel;
+}
+function whSelect0(list, value, opts = {}) {
   return h("select", { name: opts.name || "warehouse_id", required: opts.required },
     opts.all ? h("option", { value: "" }, opts.all) : (opts.required ? h("option", { value: "" }, "Выберите склад") : null),
     list.map((w) => h("option", { value: w.id, selected: w.id === value }, w.name + (w.location ? " · " + w.location : ""))));
@@ -206,10 +252,34 @@ async function scanCamera(onCode) {
 }
 
 // ---------- каркас ----------
+const ICONS = {
+  home: "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
+  stock: "M3 7l9-4 9 4-9 4-9-4zm0 5l9 4 9-4M3 17l9 4 9-4",
+  items: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  docs: "M6 2h9l5 5v15H6zM14 2v6h6M9 13h8M9 17h8",
+  orders: "M3 4h2l2.5 11h11L21 7H6.2M9 20a1 1 0 1 0 0-.01M18 20a1 1 0 1 0 0-.01",
+  partners: "M16 11a4 4 0 1 0-8 0M3 21a9 9 0 0 1 18 0M12 7a3 3 0 1 0 0-.01",
+  counts: "M9 3h6v3H9zM6 5h12v16H6zM9 11l2 2 4-4M9 17h6",
+  reports: "M4 20V10M10 20V4M16 20v-7M22 20H2",
+  catalog: "M4 5h16M4 12h16M4 19h16",
+  import: "M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3",
+  users: "M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M10 7a4 4 0 1 0 0 .01M21 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
+};
+function icon(name) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8"); svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+  const path = document.createElementNS(NS, "path"); path.setAttribute("d", ICONS[name] || ""); svg.append(path);
+  return svg;
+}
 const PAGES = [
-  ["stock", "Остатки", "cashier"], ["docs", "Документы", "cashier"], ["counts", "Инвентаризация", "cashier"],
-  ["reports", "Отчёты", "cashier"], ["catalog", "Справочники", "storekeeper"], ["import", "Загрузка из Excel", "manager"], ["users", "Сотрудники", "owner"],
+  ["home", "Главная", "cashier", "Работа"], ["stock", "Остатки", "cashier"], ["items", "Товары", "cashier"],
+  ["docs", "Документы", "cashier"], ["orders", "Заказы поставщикам", "storekeeper"], ["counts", "Инвентаризация", "cashier"],
+  ["partners", "Поставщики и долги", "manager", "Деньги"], ["reports", "Отчёты", "cashier", "Анализ"],
+  ["catalog", "Справочники", "storekeeper", "Настройки"], ["import", "Загрузка из Excel", "manager"], ["users", "Сотрудники", "owner"],
 ];
+const PARENT = { doc: "docs", newdoc: "docs", count: "counts", item: "items", order: "orders", neworder: "orders", partner: "partners" };
 function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 window.addEventListener("hashchange", route);
@@ -219,11 +289,15 @@ async function render() {
   if (!TOKEN) return app.replaceChildren(loginView());
   try { ME = ME || await get("/api/core/v1/me"); META = META || await get("/api/wh/v1/reports-meta"); }
   catch (e) { if (e.status === 401) return; return app.replaceChildren(h("main", {}, errBox(e))); }
-  app.replaceChildren(
-    h("header", {}, h("span", { class: "brand" }, "Склад · " + ME.tenant), h("span", { class: "who" }, ME.name + " · " + (ROLE[ME.role] || ME.role) + " · ",
-      h("a", { href: "#", onclick: (e) => { e.preventDefault(); logout(); } }, "Выйти")),
-      h("nav", {}, PAGES.filter((p) => can(p[2])).map(([id, title]) => h("button", { "data-p": id, onclick: () => go("#" + id) }, title)))),
-    h("main", {}));
+  const aside = h("aside", {}, h("div", { class: "brand" }, "QR ERP · Склад"), h("div", { class: "tenant" }, ME.tenant),
+    h("nav", {}, PAGES.filter((p) => can(p[2])).map(([id, title, , grp]) => [grp ? h("div", { class: "grp" }, grp) : null,
+      h("button", { "data-p": id, onclick: () => { aside.classList.remove("open"); go("#" + id); } }, icon(id), h("span", {}, title))])),
+    h("div", { class: "me" }, h("div", {}, ME.name), h("div", { class: "small", style: "opacity:.7" }, ROLE[ME.role] || ME.role),
+      h("a", { href: "#", onclick: (e) => { e.preventDefault(); logout(); } }, "Выйти")));
+  document.addEventListener("click", (e) => { if (aside.classList.contains("open") && !aside.contains(e.target) && !e.target.closest(".top")) aside.classList.remove("open"); });
+  app.replaceChildren(h("div", { class: "shell" }, aside, h("div", {},
+    h("div", { class: "top" }, h("button", { "aria-label": "Меню", onclick: () => aside.classList.toggle("open") }, "☰"), h("b", { class: "ttl" }, "Склад")),
+    h("main", {}))));
   route();
 }
 function loginView() {
@@ -238,13 +312,255 @@ function loginView() {
 }
 async function route() {
   if (!ME) return;
-  const [page, arg] = (location.hash.slice(1) || "stock").split("/");
-  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.p === page || (page === "doc" && b.dataset.p === "docs") || (page === "count" && b.dataset.p === "counts")));
+  const [page, ...rest] = (location.hash.slice(1) || "home").split("/");
+  const arg = rest.join("/");
+  const top = PARENT[page] || page;
+  document.querySelectorAll("aside nav button").forEach((b) => b.classList.toggle("on", b.dataset.p === top));
+  const t = $(".top .ttl"); if (t) t.textContent = (PAGES.find((p) => p[0] === top) || [, "Склад"])[1];
   const main = $("main"); if (!main) return;
   main.replaceChildren(h("div", { class: "muted" }, "Загрузка…"));
-  const views = { stock: stockView, docs: docsView, doc: docView, newdoc: newDocView, counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
-  try { const v = await (views[page] || stockView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
+  const views = { home: homeView, stock: stockView, items: itemsView, item: itemView, docs: docsView, doc: docView, newdoc: newDocView,
+    orders: ordersView, order: orderView, neworder: newOrderView, partners: partnersView, partner: partnerView,
+    counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
+  try { const v = await (views[page] || homeView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
   catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
+}
+const ph = (title, ...right) => h("div", { class: "ph" }, h("h1", {}, title), h("span", { class: "sp" }), right);
+const tile = (label, value, opts = {}) => h("div", { class: "tile " + (opts.tone || "") + (opts.href ? " link" : ""), onclick: opts.href ? () => go(opts.href) : null },
+  h("div", { class: "l" }, label), h("div", { class: "v" }, value));
+const initials = (name) => (name || "?").split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+const ago = (d) => { const x = new Date(d); return isNaN(x) ? "" : x.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }); };
+
+// ---------- главная ----------
+function barChart(days, series) {
+  const NS = "http://www.w3.org/2000/svg";
+  const W = 700, H = 220, P = { l: 52, r: 8, t: 10, b: 26 };
+  const svg = document.createElementNS(NS, "svg"); svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("preserveAspectRatio", "none");
+  const max = Math.max(1, ...days.flatMap((d) => series.map((s) => d[s.key] || 0)));
+  const nice = (() => { const p = Math.pow(10, Math.floor(Math.log10(max))); return Math.ceil(max / p) * p; })();
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text != null) e.textContent = text; svg.append(e); return e; };
+  const ih = H - P.t - P.b, iw = W - P.l - P.r, gw = iw / days.length, bw = Math.max(2, (gw - 6) / series.length);
+  for (let i = 0; i <= 4; i++) { const y = P.t + ih - ih * i / 4;
+    el("line", { x1: P.l, x2: W - P.r, y1: y, y2: y, stroke: "currentColor", "stroke-opacity": i ? .08 : .25 });
+    el("text", { x: P.l - 6, y: y + 4, "text-anchor": "end", "font-size": 10, fill: "currentColor", "fill-opacity": .55 }, series[0].money ? (nice * i / 4 / 100).toLocaleString("ru-RU", { maximumFractionDigits: 0 }) : Math.round(nice * i / 4)); }
+  days.forEach((d, i) => {
+    series.forEach((s, j) => { const v = d[s.key] || 0, bh = ih * v / nice;
+      const r = el("rect", { x: P.l + i * gw + 3 + j * bw, y: P.t + ih - bh, width: bw - 1, height: Math.max(0, bh), rx: 2, fill: s.color });
+      const t = document.createElementNS(NS, "title"); t.textContent = date(d.day) + " · " + s.label + ": " + (s.money ? money(v) : v); r.append(t); });
+    if (i % 2 === days.length % 2 || days.length < 10) el("text", { x: P.l + i * gw + gw / 2, y: H - 8, "text-anchor": "middle", "font-size": 10, fill: "currentColor", "fill-opacity": .55 },
+      new Date(d.day + "T12:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "numeric" }));
+  });
+  return h("div", { class: "chart" }, svg, h("div", { class: "legend" }, series.map((s) => h("span", {}, h("i", { style: "background:" + s.color }), s.label))));
+}
+async function homeView() {
+  const whs = await warehouses();
+  const sel = whSelect(whs, sessionStorage.getItem("whHome") || "", { all: "Все склады" });
+  const body = h("div", {});
+  async function draw() {
+    sessionStorage.setItem("whHome", sel.value);
+    const d = await get("/api/wh/v1/dashboard" + (sel.value ? "?warehouse_id=" + sel.value : ""));
+    const t = d.tiles, money_ = ME.can_see_cost, boss = can("manager");
+    const today = d.days.at(-1) || {};
+    const att = [
+      t.negative && ["Товары в минусе", t.negative, "bad", "#stock"], t.below_min && ["Ниже минимума", t.below_min, "warn", "#reports/below-min"],
+      t.expiring && ["Срок истекает за 3 дня", t.expiring, "warn", "#reports/expiring"], t.in_transit && ["Перемещения в пути", t.in_transit, "warn", "#docs"],
+      t.drafts && ["Черновики документов", t.drafts, "", "#docs"], t.held_sales && ["Отложенные чеки", t.held_sales, "warn", "#docs"],
+      t.unmatched_7d && ["Строки чеков без товара (7 дней)", t.unmatched_7d, "bad", "#docs"], t.open_counts && ["Идёт инвентаризация", t.open_counts, "", "#counts"],
+    ].filter(Boolean);
+    const series = boss ? [{ key: "revenue", label: "Выручка", color: "#1f6feb", money: true }, { key: "sold_cost", label: "Себестоимость продаж", color: "#9db9e6", money: true }, { key: "written_off", label: "Списано", color: "#e5484d", money: true }]
+      : money_ ? [{ key: "received", label: "Принято", color: "#30a46c", money: true }, { key: "sold_cost", label: "Продано по себестоимости", color: "#1f6feb", money: true }, { key: "written_off", label: "Списано", color: "#e5484d", money: true }]
+      : [{ key: "checks", label: "Чеков", color: "#1f6feb" }];
+    const tot = (k) => d.days.reduce((a, x) => a + (x[k] || 0), 0);
+    body.replaceChildren(
+      h("div", { class: "tiles" },
+        boss ? tile("Выручка сегодня", money(today.revenue || 0), { tone: "ok" }) : null,
+        tile("Чеков сегодня", today.checks || 0),
+        money_ ? tile("Остаток по себестоимости", money(t.stock_cost), { href: "#stock" }) : null,
+        tile("Остаток по ценам продажи", money(t.stock_retail), { href: "#stock" }),
+        tile("Позиций на складе", t.items_in_stock, { href: "#stock" }),
+        can("storekeeper") ? tile("Открытые заказы", t.open_orders, { href: "#orders" }) : null,
+        boss ? tile("Долг поставщикам", money(t.supplier_debt), { tone: t.supplier_debt ? "warn" : "", href: "#partners" }) : null),
+      h("div", { class: "grid2" },
+        h("div", { class: "card" }, h("div", { class: "row", style: "align-items:center" }, h("b", {}, "Последние 14 дней"), h("span", { class: "sp", style: "flex:1" }),
+          boss ? h("span", { class: "muted small" }, "Выручка " + money(tot("revenue")) + (tot("revenue") ? " · маржа " + money(tot("revenue") - tot("sold_cost")) : "")) : null),
+          barChart(d.days, series)),
+        h("div", { class: "card" }, h("b", {}, "Требует внимания"),
+          att.length ? h("div", { style: "margin-top:8px" }, att.map(([l, v, tone, href]) => h("div", { class: "row click", style: "justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--line);cursor:pointer", onclick: () => go(href) },
+            h("span", {}, l), h("span", { class: "tag " + tone }, v)))) : h("div", { class: "empty" }, "Всё в порядке"),
+          h("b", { style: "display:block;margin-top:16px" }, "Продаётся лучше всего, 7 дней"),
+          d.top.length ? h("table", { style: "margin-top:6px" }, d.top.map((r) => h("tr", { class: "click", onclick: () => go("#item/" + r.id) }, h("td", {}, r.name), h("td", { class: "n" }, qty(r.qty) + " " + r.unit),
+            boss ? h("td", { class: "n" }, money(r.revenue)) : null))) : h("div", { class: "empty" }, "Продаж пока нет"))));
+  }
+  sel.addEventListener("change", () => guard(null, draw));
+  await draw();
+  const acts = can("storekeeper") ? [h("button", { class: "b p", onclick: () => go("#newdoc/receipt") }, "Приёмка"), h("button", { class: "b", onclick: () => go("#neworder") }, "Заказ поставщику"),
+    h("button", { class: "b", onclick: () => go("#newdoc/transfer") }, "Перемещение"), h("button", { class: "b", onclick: () => go("#newdoc/write_off") }, "Списание")] : [];
+  return [ph("Добрый день, " + ME.name.split(" ")[0], h("div", { style: "min-width:220px" }, sel)), acts.length ? h("div", { class: "actions", style: "margin:0 0 14px" }, acts) : null, body];
+}
+
+// ---------- товары ----------
+async function itemsView() {
+  const list = await load("items", "/api/core/v1/items?limit=1000", true);
+  const filter = h("input", { type: "search", placeholder: "Название, код или штрихкод" });
+  const kind = h("select", {}, h("option", { value: "" }, "Все виды"), Object.entries(KIND).map(([k, v]) => h("option", { value: k }, v)));
+  const box = h("div", { class: "cards" });
+  const photos = {};
+  function draw() {
+    const q = filter.value.trim().toLowerCase();
+    const rows = list.filter((i) => (!kind.value || i.kind === kind.value) && (!q || i.name.toLowerCase().includes(q) || i.code.toLowerCase().includes(q) || i.barcodes.includes(q)));
+    box.replaceChildren(rows.length ? rows.slice(0, 300).map((i) => h("div", { class: "icard", onclick: () => go("#item/" + i.id) },
+      h("div", { class: "ph2" }, photos[i.id] ? h("img", { src: photos[i.id], alt: "" }) : initials(i.name)),
+      h("div", { class: "b2" }, h("div", { class: "nm" }, i.name), h("div", { class: "muted small" }, i.code + " · " + (KIND[i.kind] || i.kind)),
+        h("div", { class: "pr" }, h("span", { class: "muted" }, i.base_uom), h("b", {}, i.sale_price != null ? money(i.sale_price) : ""))))) : h("div", { class: "empty" }, "Ничего не найдено"));
+  }
+  filter.addEventListener("input", draw); kind.addEventListener("change", draw); draw();
+  (async () => { for (const i of list.filter((x) => x.has_photo).slice(0, 60)) { try { photos[i.id] = (await get("/api/core/v1/items/" + i.id)).photo; } catch {} } if (box.isConnected) draw(); })();
+  return [ph("Товары", can("manager") ? h("button", { class: "b p", onclick: () => go("#catalog/items") }, "Добавить товар") : null),
+    h("div", { class: "card" }, h("div", { class: "row" }, field("Поиск", filter), field("Вид", kind))), box];
+}
+function resizeImage(file, max = 480) {
+  return new Promise((resolve, reject) => {
+    const img = new Image(); const url = URL.createObjectURL(file);
+    img.onload = () => { const k = Math.min(1, max / Math.max(img.width, img.height)); const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k); c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url); resolve(c.toDataURL("image/jpeg", 0.82)); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Не удалось открыть картинку")); };
+    img.src = url;
+  });
+}
+async function itemView(id) {
+  const it = await get("/api/core/v1/items/" + encodeURIComponent(id));
+  const edit = can("manager");
+  const photo = h("div", { class: "photo" }, it.photo ? h("img", { src: it.photo, alt: it.name }) : initials(it.name));
+  const fileIn = h("input", { type: "file", accept: "image/*", hidden: true, onchange: (e) => guard(null, async () => {
+    const f = e.target.files[0]; if (!f) return; const data = await resizeImage(f);
+    await api("PATCH", "/api/core/v1/items/" + it.id, { photo: data }); toast("Фото сохранено"); route(); }) });
+  const price = h("input", { inputmode: "decimal", value: it.sale_price != null ? (it.sale_price / 100).toFixed(2) : "", placeholder: "0.00" });
+  const name = h("input", { value: it.name });
+  const totalQty = it.stock.reduce((a, s) => a + Number(s.qty), 0);
+  const left = h("div", {}, photo, edit ? h("div", { class: "actions" }, fileIn, h("button", { class: "b s", onclick: () => fileIn.click() }, it.photo ? "Заменить фото" : "Добавить фото"),
+    it.photo ? h("button", { class: "b s d", onclick: (e) => guard(e.target, async () => { await api("PATCH", "/api/core/v1/items/" + it.id, { photo: null }); route(); }) }, "Убрать") : null) : null,
+    h("div", { class: "card", style: "margin-top:12px" }, h("table", {}, [["Код", it.code], ["Вид", KIND[it.kind] || it.kind], ["Единица", it.base_uom],
+      it.packs.length && ["Упаковки", it.packs.map((p) => p.name + " = " + qty(p.factor)).join(", ")], it.barcodes.length && ["Штрихкоды", it.barcodes.join(", ")],
+      it.is_alcohol && ["Алкоголь", "да"], it.track_expiry && ["Сроки годности", "учитываются"]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
+  const right = h("div", {},
+    h("div", { class: "tiles" }, tile("Остаток всего", qty(totalQty) + " " + it.base_uom), tile("Продано за 30 дней", qty(it.sold_30d) + " " + it.base_uom),
+      tile("Цена продажи", it.sale_price != null ? money(it.sale_price) : "не задана"),
+      it.avg_cost != null ? tile("Себестоимость за ед.", money(it.avg_cost)) : null,
+      it.markup_pct != null ? tile("Наценка", it.markup_pct + "%", { tone: it.markup_pct < 0 ? "bad" : "ok" }) : null,
+      it.last_purchase ? tile("Последняя закупка", money(it.last_purchase.unit_price) + " · " + ago(it.last_purchase.date)) : null),
+    edit ? h("div", { class: "card" }, h("form", { onsubmit: (e) => { e.preventDefault(); guard(e.target.querySelector("button"), async () => {
+      const b = { name: name.value.trim() }; const p = toQepik(price.value); b.sale_price = p === undefined ? null : p;
+      await api("PATCH", "/api/core/v1/items/" + it.id, b); toast("Сохранено"); cache.items = null; route(); }); } },
+      h("div", { class: "row" }, field("Название", name), field("Цена продажи за " + it.base_uom + ", ₼", price)), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "Сохранить")))) : null,
+    h("div", { class: "card" }, h("b", {}, "Остатки по складам"), it.stock.length ? h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, h("tr", {}, h("th", {}, "Склад"), h("th", { class: "n" }, "Остаток"), h("th", { class: "n" }, "Минимум"), ME.can_see_cost ? h("th", { class: "n" }, "Себестоимость") : null),
+      it.stock.map((s) => h("tr", {}, h("td", {}, s.warehouse), h("td", { class: "n" }, h("span", { class: Number(s.qty) < 0 ? "tag bad" : s.min_qty != null && Number(s.qty) < Number(s.min_qty) ? "tag warn" : "" }, qty(s.qty))),
+        h("td", { class: "n muted" }, s.min_qty != null ? qty(s.min_qty) : "—"), ME.can_see_cost ? h("td", { class: "n" }, money(s.cost)) : null)))) : h("div", { class: "empty" }, "На складах нет")),
+    can("storekeeper") ? h("div", { class: "actions" }, h("button", { class: "b", onclick: () => go("#reports/item-card?item=" + encodeURIComponent(it.code)) }, "Движение товара"),
+      h("button", { class: "b", onclick: () => guard(null, async () => { const r = await get("/api/core/v1/items/" + it.id + "/recipe");
+        toast(r ? "Тех. карта: " + r.lines.map((l) => l.name + " " + qty(l.qty_gross)).join(", ") : "Тех. карты нет"); }) }, "Тех. карта")) : null);
+  return [ph(it.name, h("button", { class: "b", onclick: () => go("#items") }, "Все товары")), h("div", { class: "split" }, left, right)];
+}
+
+// ---------- заказы поставщикам ----------
+const OSTATE = { ordered: ["Заказан", "warn"], partial: ["Пришёл частично", "warn"], received: ["Пришёл", "ok"], closed: ["Закрыт", ""], cancelled: ["Отменён", "bad"] };
+const otag = (s) => { const [t, c] = OSTATE[s] || [s, ""]; return h("span", { class: "tag " + c }, t); };
+async function ordersView() {
+  const st = h("select", {}, h("option", { value: "open" }, "Открытые"), h("option", { value: "closed" }, "Закрытые"), h("option", { value: "cancelled" }, "Отменённые"), h("option", { value: "" }, "Все"));
+  const box = h("div", {});
+  async function draw() { const rows = await get("/api/wh/v1/purchase-orders" + (st.value ? "?status=" + st.value : ""));
+    box.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "№"), h("th", {}, "Поставщик"), h("th", {}, "Склад"), h("th", {}, "Ожидается"), h("th", {}, "Статус"), h("th", { class: "n" }, "Сумма")),
+      rows.map((o) => h("tr", { class: "click", onclick: () => go("#order/" + o.id) }, h("td", {}, o.number), h("td", {}, o.partner), h("td", {}, o.warehouse),
+        h("td", {}, o.expected_at ? h("span", { class: o.state !== "received" && o.expected_at < today() ? "tag bad" : "" }, date(o.expected_at)) : "—"), h("td", {}, otag(o.state)), h("td", { class: "n" }, money(o.total)))))) : h("div", { class: "empty" }, "Заказов нет")); }
+  st.addEventListener("change", () => guard(null, draw)); await draw();
+  return [ph("Заказы поставщикам", h("button", { class: "b p", onclick: () => go("#neworder") }, "Новый заказ")), h("div", { class: "card" }, h("div", { class: "row" }, field("Показать", st)), h("div", { style: "margin-top:10px" }, box))];
+}
+async function newOrderView() {
+  const [whs, partners] = await Promise.all([warehouses(), load("partners", "/api/core/v1/partners", true)]);
+  const wh = whSelect(whs, sessionStorage.getItem("wh") || "", { required: true });
+  const partner = h("select", {}, h("option", { value: "" }, "Выберите поставщика"), partners.map((p) => h("option", { value: p.id }, p.name)));
+  const exp = h("input", { type: "date", min: today() }); const note = h("input", { placeholder: "Комментарий для себя" });
+  const lines = []; const box = h("div", { class: "lines" }); const total = h("div", { class: "muted" });
+  const recalc = () => { let s = 0; for (const l of lines) { const p = Number(normQty(l.price.value)), q = Number(normQty(l.qty.value)); if (p && q) s += p * q * 100; } total.replaceChildren("Строк: " + lines.length + (s ? " · Сумма: " + money(Math.round(s)) : "")); };
+  async function add(it) {
+    if (lines.some((l) => l.item.id === it.id)) return toast("Этот товар уже в заказе");
+    let last = null; try { last = ME.can_see_cost ? (await get("/api/core/v1/items/" + it.id)).last_purchase : null; } catch {}
+    const l = { item: it, qty: h("input", { inputmode: "decimal", value: "1" }), price: h("input", { inputmode: "decimal", value: last ? (last.unit_price / 100).toFixed(2) : "" }) };
+    [l.qty, l.price].forEach((x) => x.addEventListener("input", recalc));
+    l.el = h("div", { class: "ln" }, h("div", { class: "nm" }, it.name, h("div", { class: "muted small" }, it.code + (last ? " · прошлая цена " + money(last.unit_price) : ""))),
+      field("Количество, " + it.base_uom, l.qty), field("Цена за " + it.base_uom + ", ₼", l.price), h("span"),
+      h("button", { type: "button", class: "b s d", onclick: () => { lines.splice(lines.indexOf(l), 1); l.el.remove(); recalc(); } }, "×"));
+    lines.push(l); box.append(l.el); l.qty.focus(); l.qty.select(); recalc();
+  }
+  const btn = h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+    if (!partner.value) throw new Error("Выберите поставщика"); if (!wh.value) throw new Error("Выберите склад"); if (!lines.length) throw new Error("Добавьте товары");
+    const body = { partner_id: partner.value, warehouse_id: wh.value, expected_at: exp.value || undefined, note: note.value.trim() || undefined,
+      lines: lines.map((l) => { const p = toQepik(l.price.value); if (p === undefined) throw new Error("Укажите цену для «" + l.item.name + "»"); return { item: l.item.id, qty: normQty(l.qty.value), price: p }; }) };
+    const o = await post("/api/wh/v1/purchase-orders", body); toast("Заказ №" + o.number + " создан"); go("#order/" + o.id); }) }, "Создать заказ");
+  return [ph("Новый заказ поставщику"), h("div", { class: "card" }, h("div", { class: "row" }, field("Поставщик", partner), field("Склад", wh), field("Ожидается", exp), field("Комментарий", note)),
+    !partners.length ? h("div", { class: "msg warn" }, "Поставщиков пока нет. Добавьте их в разделе «Справочники».") : null,
+    h("h2", {}, "Товары"), h("p", { class: "muted small" }, "Цены подставляются из последней приёмки, их можно поменять. Цена — за базовую единицу товара."),
+    itemPicker(add), box, total, h("div", { class: "actions" }, btn, h("button", { class: "b", onclick: () => history.back() }, "Отмена")))];
+}
+async function orderView(id) {
+  const o = await get("/api/wh/v1/purchase-orders/" + encodeURIComponent(id));
+  const open = o.status === "open" && o.state !== "received";
+  const inputs = o.lines.map((l) => ({ l, qty: h("input", { inputmode: "decimal", value: Number(l.remaining) > 0 ? l.remaining : "0", style: "max-width:100px;text-align:right" }),
+    price: h("input", { inputmode: "decimal", value: (l.price / 100).toFixed(2), style: "max-width:100px;text-align:right" }) }));
+  const ref = h("input", { placeholder: "Номер накладной" });
+  const pct = (l) => Math.min(100, Math.round(Number(l.received) / Number(l.qty) * 100));
+  const card = h("div", { class: "card" },
+    h("div", { class: "tw" }, h("table", {}, [["Статус", otag(o.state)], ["Поставщик", o.partner], ["Склад", o.warehouse], ["Ожидается", o.expected_at ? date(o.expected_at) : "—"], ["Сумма", money(o.total)], o.note && ["Комментарий", o.note], ["Создал", (o.created_by || "") + ", " + dt(o.created_at)]].filter(Boolean).map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))),
+    h("h2", {}, "Товары"), h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Товар"), h("th", { class: "n" }, "Заказано"), h("th", {}, "Пришло"), h("th", { class: "n" }, "Цена"), open ? h("th", { class: "n" }, "Принимаем") : null, open ? h("th", { class: "n" }, "Цена в накладной") : null),
+      inputs.map(({ l, qty: q, price }) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, l.code)), h("td", { class: "n" }, qty(l.qty) + " " + l.unit),
+        h("td", {}, h("div", { class: "small" }, qty(l.received) + " " + l.unit), h("div", { class: "bar" }, h("i", { style: "width:" + pct(l) + "%" }))), h("td", { class: "n" }, money(l.price)),
+        open ? h("td", { class: "n" }, q) : null, open ? h("td", { class: "n" }, price) : null)))),
+    o.receipts.length ? [h("h2", {}, "Приёмки"), h("div", {}, o.receipts.map((r) => h("div", {}, h("a", { href: "#doc/" + r.id }, "Приёмка №" + r.number + " от " + date(r.doc_date)), " ", tag(r.status))))] : null);
+  const acts = h("div", { class: "actions" });
+  if (open) acts.append(field("Накладная", ref), h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+    const lines = inputs.map(({ l, qty: q, price }) => ({ item: l.item_id, qty: normQty(q.value) || "0", price: toQepik(price.value) })).filter((x) => Number(x.qty) > 0);
+    if (!lines.length) throw new Error("Укажите, сколько пришло");
+    const r = await post("/api/wh/v1/purchase-orders/" + o.id + "/receive", { lines, order_ref: ref.value.trim() || undefined }); toast("Приёмка №" + r.doc_number + " проведена"); route(); }) }, "Принять на склад"));
+  if (o.status === "open" && can("manager")) acts.append(o.receipts.some((r) => r.status === "posted")
+    ? h("button", { class: "b", onclick: (e) => { if (confirm("Закрыть заказ? Недопоставленное больше не ждём.")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/close"); route(); }); } }, "Закрыть заказ")
+    : h("button", { class: "b d", onclick: (e) => { if (confirm("Отменить заказ №" + o.number + "?")) guard(e.target, async () => { await post("/api/wh/v1/purchase-orders/" + o.id + "/cancel"); route(); }); } }, "Отменить заказ"));
+  card.append(acts);
+  return [ph("Заказ поставщику №" + o.number, h("button", { class: "b", onclick: () => go("#orders") }, "Все заказы")), card];
+}
+
+// ---------- поставщики и долги ----------
+const METHOD = { bank: "Банк", cash: "Наличные", card: "Карта" };
+function paymentForm(partners, preset, onDone) {
+  const p = h("select", {}, h("option", { value: "" }, "Выберите контрагента"), partners.map((x) => h("option", { value: x.id }, x.name)));
+  p.value = preset || "";
+  const amount = h("input", { inputmode: "decimal", placeholder: "0.00" }), method = h("select", {}, Object.entries(METHOD).map(([k, v]) => h("option", { value: k }, v)));
+  const when = h("input", { type: "date", value: today(), max: today() }), note = h("input", { placeholder: "Например: счёт 125" });
+  return form([field("Кому", p), field("Сумма, ₼", amount), field("Как", method), field("Дата", when), field("Комментарий", note)], "Записать оплату", async () => {
+    if (!p.value) throw new Error("Выберите контрагента"); const a = toQepik(amount.value); if (!a) throw new Error("Укажите сумму");
+    await post("/api/core/v1/payments", { partner_id: p.value, amount: a, method: method.value, paid_at: when.value === today() ? undefined : new Date(when.value + "T12:00:00").toISOString(), note: note.value.trim() || undefined });
+    toast("Оплата записана"); onDone(); });
+}
+async function partnersView() {
+  const rows = await get("/api/core/v1/partner-balances");
+  const debt = rows.reduce((a, r) => a + Math.max(0, r.debt), 0);
+  return [ph("Поставщики и долги"), h("div", { class: "tiles" }, tile("Мы должны поставщикам", money(debt), { tone: debt ? "warn" : "ok" }), tile("Контрагентов", rows.length)),
+    h("h2", {}, "Оплата поставщику"), paymentForm(rows, "", route),
+    h("div", { class: "card" }, rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Контрагент"), h("th", { class: "n" }, "Закуплено"), h("th", { class: "n" }, "Возвраты"), h("th", { class: "n" }, "Оплачено"), h("th", { class: "n" }, "Долг"), h("th", {}, "Последний документ")),
+      rows.map((r) => h("tr", { class: "click", onclick: () => go("#partner/" + r.id) }, h("td", {}, r.name, h("div", { class: "muted small" }, [r.voen && "VÖEN " + r.voen, r.open_orders && "заказов: " + r.open_orders].filter(Boolean).join(" · "))),
+        h("td", { class: "n" }, money(r.purchased)), h("td", { class: "n" }, money(r.returned)), h("td", { class: "n" }, money(r.paid)),
+        h("td", { class: "n" }, h("span", { class: r.debt > 0 ? "tag warn" : r.debt < 0 ? "tag ok" : "" }, money(r.debt))), h("td", { class: "muted small" }, r.last_doc ? date(r.last_doc) : "—"))))) : h("div", { class: "empty" }, "Контрагентов пока нет"))];
+}
+async function partnerView(id) {
+  const [l, all] = await Promise.all([get("/api/core/v1/partners/" + encodeURIComponent(id) + "/ledger"), get("/api/core/v1/partner-balances")]);
+  const KINDS = { receipt: "Приёмка", return: "Возврат поставщику", payment: "Оплата" };
+  const p = l.partner;
+  return [ph(p.name, h("button", { class: "b", onclick: () => go("#partners") }, "Все поставщики")),
+    h("div", { class: "tiles" }, tile("Закуплено", money(p.purchased)), tile("Возвраты", money(p.returned)), tile("Оплачено", money(p.paid)), tile(p.debt >= 0 ? "Мы должны" : "Переплата", money(Math.abs(p.debt)), { tone: p.debt > 0 ? "warn" : "ok" })),
+    paymentForm(all, p.id, route),
+    h("div", { class: "card" }, h("b", {}, "История"), l.entries.length ? h("div", { class: "tw" }, h("table", { style: "margin-top:6px" }, h("tr", {}, h("th", {}, "Дата"), h("th", {}, "Операция"), h("th", { class: "n" }, "Сумма"), h("th", { class: "n" }, "Долг после"), h("th", {})),
+      l.entries.slice().reverse().map((e) => h("tr", {}, h("td", {}, date(e.at)), h("td", {}, e.kind === "payment" ? KINDS[e.kind] + (e.note ? " · " + (METHOD[e.note] || e.note) : "") : h("a", { href: "#doc/" + e.id }, KINDS[e.kind] + " №" + e.number + (e.note ? " · " + e.note : ""))),
+        h("td", { class: "n" }, h("span", { class: e.amount < 0 ? "muted" : "" }, (e.amount > 0 ? "+" : "") + money(e.amount))), h("td", { class: "n" }, money(e.balance)),
+        h("td", {}, e.kind === "payment" ? h("button", { class: "b s d", onclick: (ev) => { if (confirm("Отменить эту оплату?")) guard(ev.target, async () => { await post("/api/core/v1/payments/" + e.id + "/cancel"); route(); }); } }, "Отменить") : null))))) : h("div", { class: "empty" }, "Операций пока нет"))];
 }
 
 // ---------- остатки ----------
@@ -264,19 +580,21 @@ async function stockView() {
     const f = filter.value.trim().toLowerCase();
     const whName = Object.fromEntries(whs.map((w) => [w.id, w.name]));
     const list = rows.filter((r) => !f || r.code.toLowerCase().includes(f) || (items[r.item_id]?.name || "").toLowerCase().includes(f));
-    const total = list.reduce((s, r) => s + (r.cost || 0), 0);
+    const total = list.reduce((s, r) => s + (r.cost || 0), 0), retail = list.reduce((s, r) => s + (r.retail || 0), 0);
     out.replaceChildren(
-      ME.can_see_cost ? h("div", { class: "kpi" }, h("div", {}, h("span", { class: "muted small" }, "Позиций"), h("b", {}, list.length)), h("div", {}, h("span", { class: "muted small" }, "Себестоимость остатка"), h("b", {}, money(total)))) : null,
-      list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Товар"), sel.value ? null : h("th", {}, "Склад"), h("th", { class: "n" }, "Остаток"), ME.can_see_cost ? h("th", { class: "n" }, "Себестоимость") : null),
+      h("div", { class: "tiles" }, tile("Позиций", list.length), ME.can_see_cost ? tile("По себестоимости", money(total)) : null, tile("По ценам продажи", money(retail)),
+        ME.can_see_cost && retail && total ? tile("Возможная наценка", money(retail - total), { tone: "ok" }) : null),
+      list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Товар"), sel.value ? null : h("th", {}, "Склад"), h("th", { class: "n" }, "Остаток"), ME.can_see_cost ? h("th", { class: "n" }, "Себестоимость") : null, h("th", { class: "n" }, "По цене продажи")),
         list.map((r) => { const it = items[r.item_id] || {}; const neg = Number(r.qty) < 0;
-          return h("tr", { class: "click", onclick: () => go("#reports/item-card?item=" + encodeURIComponent(r.code) + (sel.value ? "&warehouse_id=" + sel.value : "")) },
+          return h("tr", { class: "click", onclick: () => go("#item/" + r.item_id) },
             h("td", {}, it.name || r.code, h("div", { class: "muted small" }, r.code)), sel.value ? null : h("td", {}, whName[r.warehouse_id] || ""),
-            h("td", { class: "n" }, h("span", { class: neg ? "tag bad" : "" }, qty(r.qty) + " " + (it.base_uom || ""))), ME.can_see_cost ? h("td", { class: "n" }, money(r.cost)) : null); })))
+            h("td", { class: "n" }, h("span", { class: neg ? "tag bad" : "" }, qty(r.qty) + " " + (it.base_uom || ""))), ME.can_see_cost ? h("td", { class: "n" }, money(r.cost)) : null,
+            h("td", { class: "n" }, r.retail != null ? money(r.retail) : h("span", { class: "muted" }, "—"))); })))
         : h("div", { class: "empty" }, rows.length ? "Ничего не найдено" : "На складе пока ничего нет"));
   }
   sel.addEventListener("change", () => guard(null, loadRows)); filter.addEventListener("input", draw);
   await loadRows();
-  return [h("h1", {}, "Остатки"), h("div", { class: "card" }, h("div", { class: "row" }, field("Склад", sel), field("Поиск", filter)), h("p", { class: "muted small" }, "Нажмите на товар, чтобы открыть его карточку движения.")), h("div", { class: "card" }, out)];
+  return [ph("Остатки"), h("div", { class: "card" }, h("div", { class: "row" }, field("Склад", sel), field("Поиск", filter)), h("p", { class: "muted small" }, "Нажмите на товар, чтобы открыть его карточку.")), h("div", { class: "card" }, out)];
 }
 
 // ---------- документы ----------
@@ -307,7 +625,7 @@ async function docsView() {
   }
   [fType, fStatus, fWh].forEach((s) => s.addEventListener("change", () => guard(null, () => loadDocs(false))));
   await loadDocs(false);
-  return [h("h1", {}, "Документы"),
+  return [ph("Документы"),
     can("storekeeper") ? h("div", { class: "card" }, h("div", { class: "actions", style: "margin-top:0" }, CREATE_TYPES.filter(([, r]) => can(r)).map(([t]) => h("button", { class: "b" + (t === "receipt" ? " p" : ""), onclick: () => go("#newdoc/" + t) }, DOC[t])))) : null,
     h("div", { class: "card" }, h("div", { class: "row" }, field("Тип", fType), field("Статус", fStatus), field("Склад", fWh)), out)];
 }
@@ -381,7 +699,7 @@ async function newDocView(type) {
     h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => save(true, e.target) }, "Провести"), h("button", { class: "b", onclick: (e) => save(false, e.target) }, "Сохранить черновик"),
       h("button", { class: "b", onclick: () => history.back() }, "Отмена")),
     type === "write_off" && !can("manager") ? h("p", { class: "muted small" }, "Списание проводит управляющий или владелец. Вы можете сохранить черновик.") : null);
-  return [h("h1", {}, "Новый документ: " + DOC[type]), card];
+  return [ph("Новый документ: " + DOC[type]), card];
 }
 
 async function docView(id) {
@@ -411,7 +729,7 @@ async function docView(id) {
     acts.append(h("button", { class: "b d", onclick: (e) => { if (confirm("Отменить документ №" + d.number + "? Остатки вернутся как были до него.")) guard(e.target, async () => { await post("/api/wh/v1/docs/" + d.id + "/cancel"); toast("Документ отменён"); route(); }); } }, "Отменить документ"));
   acts.append(h("button", { class: "b", onclick: () => go("#docs") }, "К списку"));
   card.append(h("h2", {}, "Строки"), lines, receiving ? h("p", { class: "muted small" }, "Проверьте, сколько пришло на самом деле, в базовых единицах. Разница уйдёт в недостачу.") : null, acts);
-  return [h("h1", {}, DOC[d.type] + " №" + d.number), card];
+  return [ph(DOC[d.type] + " №" + d.number), card];
 }
 
 // ---------- инвентаризация ----------
@@ -420,7 +738,7 @@ async function countsView() {
   const list = await get("/api/wh/v1/counts?limit=50");
   const sel = whSelect(whs, sessionStorage.getItem("wh") || "", { required: true });
   const blind = h("input", { type: "checkbox" });
-  return [h("h1", {}, "Инвентаризация"),
+  return [ph("Инвентаризация"),
     can("storekeeper") ? h("div", { class: "card" }, h("h2", { style: "margin-top:0" }, "Начать новую"), h("div", { class: "row" }, field("Склад", sel), h("label", { class: "check" }, blind, "Слепая: сотрудники не видят учётный остаток")),
       h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { if (!sel.value) throw new Error("Выберите склад"); const c = await post("/api/wh/v1/counts", { warehouse_id: sel.value, blind: blind.checked }); go("#count/" + c.id); }) }, "Начать"))) : null,
     h("div", { class: "card" }, list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "Склад"), h("th", {}, "Начата"), h("th", {}, "Статус"), h("th", { class: "n" }, "Позиций")),
@@ -458,7 +776,7 @@ async function countView(id) {
       const r = await post("/api/wh/v1/counts/" + c.id + "/complete"); toast("Завершено: недостача " + money(r.shortage_cost) + ", излишек " + money(r.surplus_cost)); route(); }); } }, "Завершить инвентаризацию"));
   }
   acts.append(h("button", { class: "b", onclick: () => go("#counts") }, "К списку"));
-  return [h("h1", {}, "Инвентаризация"), h("div", { class: "card" }, h("div", { class: "row" }, h("div", {}, tag(c.status), c.blind ? h("span", { class: "tag", style: "margin-left:6px" }, "слепая") : null)),
+  return [ph("Инвентаризация"), h("div", { class: "card" }, h("div", { class: "row" }, h("div", {}, tag(c.status), c.blind ? h("span", { class: "tag", style: "margin-left:6px" }, "слепая") : null)),
     open ? [h("h2", {}, "Добавить товар"), itemPicker((it, pack, q) => { const cur = pending.get(it.id)?.qty ?? c.lines.find((l) => l.item_id === it.id)?.counted_qty; pending.set(it.id, { item: it, qty: q ?? cur ?? "" }); draw(); setTimeout(() => box.querySelector("input")?.focus(), 0); })] : null,
     h("h2", {}, "Подсчёт"), box, open ? h("p", { class: "muted small" }, "Можно сохранять по частям. Учётный остаток берётся на момент подсчёта каждой позиции.") : null, acts)];
 }
@@ -481,7 +799,7 @@ async function reportsView(arg) {
   const preset = new URLSearchParams(qs || "");
   const whs = await warehouses();
   const rep = REPORTS.find((r) => r[0] === name);
-  if (!rep) return [h("h1", {}, "Отчёты"), h("div", { class: "empty" }, "Для вашей роли отчётов нет")];
+  if (!rep) return [ph("Отчёты"), h("div", { class: "empty" }, "Для вашей роли отчётов нет")];
   const pick = h("select", { onchange: (e) => go("#reports/" + e.target.value) }, avail.map((r) => h("option", { value: r[0], selected: r[0] === name }, r[1])));
   const f = {}; const fields = [];
   const monthAgo = (() => { const d = new Date(); d.setDate(d.getDate() - 30); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); })();
@@ -518,7 +836,7 @@ async function reportsView(arg) {
       h("button", { class: "b", onclick: (e) => guard(e.target, () => download("/api/wh/v1/reports/" + name + "?format=xlsx&" + params())) }, "Скачать Excel"),
       h("button", { class: "b", onclick: (e) => guard(e.target, () => download("/api/wh/v1/reports/" + name + "?format=csv&" + params())) }, "CSV")));
   if (!rep[3].some((p) => p.endsWith("!")) || preset.get("item")) setTimeout(() => run(null), 0);
-  return [h("h1", {}, "Отчёты"), card, h("div", { class: "card" }, out)];
+  return [ph("Отчёты"), card, h("div", { class: "card" }, out)];
 }
 
 // ---------- справочники ----------
@@ -527,7 +845,7 @@ async function catalogView(tab) {
   tab = tabs.some((t) => t[0] === tab) ? tab : "items";
   const bar = h("div", { class: "actions", style: "margin:0 0 12px" }, tabs.map(([k, t]) => h("button", { class: "b s" + (k === tab ? " p" : ""), onclick: () => go("#catalog/" + k) }, t)));
   const body = await ({ items: catItems, warehouses: catWarehouses, partners: catPartners, reasons: catReasons, minmax: catMinMax, locations: catLocations })[tab]();
-  return [h("h1", {}, "Справочники"), bar, body].flat();
+  return [ph("Справочники"), bar, body].flat();
 }
 function form(fields, submitText, onSubmit) {
   const card = h("div", { class: "card" });
@@ -647,7 +965,7 @@ async function importView() {
     checked = b; doBtn.disabled = false; out.replaceChildren(h("div", { class: "msg ok" }, "Ошибок нет. Вот что будет загружено:"), summary(r.summary));
   }) }, "Проверить файл");
   fileIn.addEventListener("change", () => { doBtn.disabled = true; checked = null; out.replaceChildren(); });
-  return [h("h1", {}, "Загрузка из Excel"), h("div", { class: "card" },
+  return [ph("Загрузка из Excel"), h("div", { class: "card" },
     h("p", { class: "small" }, "В одном файле могут быть листы «Товары», «Тех. карты» и «Остатки». Сначала файл проверяется целиком: если в какой-то строке ошибка, ничего не сохраняется, а программа покажет лист и номер строки."),
     h("div", { class: "actions", style: "margin-top:0" }, h("button", { class: "b s", onclick: (e) => guard(e.target, () => download("/api/core/v1/import/template")) }, "Скачать шаблон с примерами")),
     h("div", { class: "row", style: "margin-top:12px" }, field("Файл Excel или CSV", fileIn), field("Лист для CSV", sheet), field("Склад для остатков", wh), field("Дата остатков", date_)),
@@ -669,7 +987,7 @@ async function usersView() {
   });
   const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "Имя"), h("th", {}, "Роль")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (вы)") : null), h("td", {}, ROLE[u.role] || u.role))));
   const listBox = h("div", {}, table(list));
-  return [h("h1", {}, "Сотрудники"), h("p", { class: "muted small" }, "Кассир видит остатки и принимает перемещения, кладовщик ведёт документы и инвентаризации, управляющий проводит списания и видит маржу. Права проверяет сервер."),
+  return [ph("Сотрудники"), h("p", { class: "muted small" }, "Кассир видит остатки и принимает перемещения, кладовщик ведёт документы и инвентаризации, управляющий проводит списания и видит маржу. Права проверяет сервер."),
     create, out, h("div", { class: "card" }, listBox)];
 }
 

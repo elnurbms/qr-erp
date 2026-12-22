@@ -39,6 +39,7 @@ class Page {
   constructor(public tab: any) {}
   get win() { return this.tab.mainFrame.window; }
   get doc() { return this.win.document; }
+  async waitText(t: string, ms = 4000) { const end = Date.now() + ms; while (Date.now() < end) { if (this.text().includes(t)) return true; await Bun.sleep(50); } return false; }
   async idle(ms = 60) { for (let i = 0; i < 3; i++) { await this.tab.waitUntilComplete(); await Bun.sleep(ms); } }
   text() {
     const t = this.doc.querySelector("#app").textContent as string;
@@ -74,8 +75,11 @@ test("без токена — вход; неверный токен не пус�
   p.doc.querySelector("input[type=password]").value = w.t.token;
   p.doc.querySelector("form").dispatchEvent(new p.win.Event("submit", { bubbles: true, cancelable: true }));
   await p.idle();
-  expect(p.text()).toContain("Склад · Тестовая группа");
+  expect(p.text()).toContain("Тестовая группа");
+  expect(p.text()).toContain("Добрый день, Владелец");
+  expect(p.text()).toContain("Последние 14 дней");
   expect(p.win.localStorage.getItem("qrerp_token")).toBe(w.t.token);
+  await p.go("#stock");
   expect(p.text()).toContain("На складе пока ничего нет");
 });
 
@@ -133,6 +137,7 @@ test("перемещение и приём с недостачей", async () =>
 test("кассир: нет справочников, загрузки и себестоимости; списание не создаёт", async () => {
   const c = await open(w.cashier.token);
   const nav = c.doc.querySelector("nav").textContent;
+  await c.go("#stock");
   expect(nav).toContain("Остатки");
   expect(nav).not.toContain("Справочники");
   expect(nav).not.toContain("Загрузка");
@@ -205,7 +210,59 @@ test("справочники: новый товар с упаковкой; со�
   const tok = p.doc.querySelector("input[readonly]").value;
   expect(tok.length).toBeGreaterThan(30);
   const n = await open(tok);
-  expect(n.text()).toContain("Новый кассир · Кассир");
+  expect(n.text()).toContain("Новый кассирКассир");
+  expect(n.text()).not.toContain("Поставщики и долги");
+});
+
+test("заказ поставщику: создание, приёмка частями, долг и оплата", async () => {
+  const p = await open(w.t.token);
+  await p.go("#neworder");
+  await p.set(p.field("Поставщик"), w.sup2.id);
+  await p.set(p.field("Склад"), w.wh2.id);
+  await p.pick("bread");
+  const [q, pr] = [...p.doc.querySelectorAll(".lines .ln input")] as any[];
+  await p.set(q, "10"); await p.set(pr, "1,20");
+  expect(p.text()).toContain("Сумма: 12,00 ₼");
+  await p.click("Создать заказ");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("Заказ поставщику №");
+  expect(p.text()).toContain("Заказан");
+  const [rq] = [...p.doc.querySelectorAll("td.n input")] as any[];
+  await p.set(rq, "6");
+  await p.click("Принять на склад");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("Пришёл частично");
+  expect(await stock(sql, w.wh2.id, "bread")).toEqual({ qty: "6.000", cost: 720 });
+  await p.click("Принять на склад");
+  expect(p.text()).toContain("Пришёл");
+  expect(await stock(sql, w.wh2.id, "bread")).toEqual({ qty: "10.000", cost: 1200 });
+  await p.go("#partner/" + w.sup2.id);
+  expect(p.text()).toContain("Мы должны");
+  expect(p.text()).toContain("12,00 ₼");
+  await p.set(p.field("Сумма, ₼"), "5");
+  await p.click("Записать оплату");
+  expect(p.errors()).toEqual([]);
+  expect(await p.waitText("Оплачено5,00 ₼")).toBe(true);
+  expect(p.text()).toContain("Мы должны7,00 ₼");
+  await p.go("#home");
+  expect(p.text()).toContain("Долг поставщикам");
+  expect(p.text()).toContain("Открытые заказы");
+});
+
+test("карточка товара: цена продажи, наценка, розничная сумма в остатках", async () => {
+  const p = await open(w.t.token);
+  await p.go("#item/" + w.bread.id);
+  expect(p.text()).toContain("Цена продажи");
+  await p.set(p.field("Цена продажи за kg, ₼"), "2.40");
+  await p.click("Сохранить");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("2,40 ₼");
+  expect(p.text()).toContain("100%");
+  await p.go("#stock");
+  await p.set(p.field("Склад"), w.wh2.id);
+  expect(p.text()).toContain("24,00 ₼");
+  await p.go("#items");
+  expect(p.text()).toContain("Хлеб");
 });
 
 test("выход забывает токен", async () => {

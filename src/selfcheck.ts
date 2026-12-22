@@ -78,5 +78,11 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   const docsList = (await call("GET", `${W}/docs?warehouse_id=${wh.id}&type=receipt`)).data;
   check("список документов для экрана", Array.isArray(docsList) && docsList.length === 1 && docsList[0].status === "posted", true);
 
+  const po = await ok("POST", `${W}/purchase-orders`, { partner_id: sup.id, warehouse_id: wh.id, lines: [{ item: `keg-${s}`, qty: 10, price: 300 }] });
+  const got = await ok("POST", `${W}/purchase-orders/${po.id}/receive`, { lines: [{ item: `keg-${s}`, qty: 4 }] });
+  check("заказ поставщику принят частично", [got.state, await stockOf(wh.id, `keg-${s}`)], ["partial", { qty: "33.480", cost: 10044 }]);
+  const dash = await ok("GET", `${W}/dashboard?warehouse_id=${wh.id}`);
+  check("главная страница", [dash.days.length, dash.tiles.open_orders], [14, 1]);
+
   return fails;
 }
