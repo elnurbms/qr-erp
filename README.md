@@ -17,7 +17,7 @@ DATABASE_URL=postgres://… PORT=3000 bun src/server.ts
 Нужен пустой Postgres (тесты пересоздают схемы `core` и `wh`):
 
 ```
-TEST_DATABASE_URL=postgres://… bun test
+TEST_DATABASE_URL=postgres://… bun test --timeout 60000   # включая проверку экранов в happy-dom
 bunx tsc -p .
 ```
 
@@ -51,6 +51,15 @@ bunx tsc -p .
 | GET | /api/core/v1/import/template — шаблон Excel с примерами |
 | POST | /api/core/v1/users, companies, locations, partners, items, webhooks; /api/wh/v1/warehouses, reasons |
 | PUT | /api/core/v1/companies/{id}/closed-until, /api/core/v1/settings/{key}, /api/wh/v1/stock-rules |
+
+## Экраны
+
+Сервер отдаёт страницу склада по адресу `/`: вход по токену, остатки, документы (приёмка, списание, перемещение
+и его приём, возврат поставщику, излишки, начальные остатки), инвентаризация, отчёты с выгрузкой в Excel,
+справочники, загрузка из Excel, сотрудники. Подходит для телефона; штрихкод вводится сканером (как клавиатура)
+или камерой там, где браузер это умеет. Права проверяет сервер, страница только прячет лишние кнопки.
+Списки для экранов: `GET /api/core/v1/me, companies, locations, partners, users, items?q=, items/{id}/recipe`,
+`GET /api/wh/v1/warehouses, reasons, stock-rules, docs?type&status&warehouse_id&before, docs/{id}, counts, reports-meta`.
 
 ## Сборка для Railway Function
 

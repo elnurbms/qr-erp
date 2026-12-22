@@ -72,5 +72,11 @@ export async function runSmoke(BASE: string, TOKEN: string, log: (s: string) => 
   const xl = await fetch(BASE + `${W}/reports/write-offs?${period}&format=xlsx`, { headers: { authorization: `Bearer ${TOKEN}` } });
   check("выгрузка в Excel", xl.headers.get("content-type")?.includes("spreadsheetml"), true);
 
+  const pageRes = await fetch(BASE + "/");
+  const pageHtml = await pageRes.text();
+  check("экраны открываются", [pageRes.status, pageHtml.includes("<title>Склад QR ERP</title>")], [200, true]);
+  const docsList = (await call("GET", `${W}/docs?warehouse_id=${wh.id}&type=receipt`)).data;
+  check("список документов для экрана", Array.isArray(docsList) && docsList.length === 1 && docsList[0].status === "posted", true);
+
   return fails;
 }

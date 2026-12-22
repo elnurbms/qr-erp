@@ -2486,7 +2486,866 @@ function importTemplate() {
   ]);
 }
 
+// src/core/lists.ts
+var isUuid4 = (s) => typeof s === "string" && /^[0-9a-f-]{36}$/i.test(s);
+var limitOf = (q, def = 100, max = 500) => {
+  const n = Number(q.get("limit") ?? def);
+  if (!Number.isInteger(n) || n < 1 || n > max)
+    throw new HttpError(400, "bad_limit", `limit: \u043E\u0442 1 \u0434\u043E ${max}`);
+  return n;
+};
+async function me(sql, ctx) {
+  const [u] = await sql`select u.name, t.name as tenant from core.users u join core.tenants t on t.id = u.tenant_id
+    where u.id = ${ctx.userId}`;
+  return { user_id: ctx.userId, name: u.name, role: ctx.role, tenant: u.tenant, can_see_cost: canSeeCost(ctx) };
+}
+async function companies(sql, ctx) {
+  requireRole(ctx, "cashier");
+  return sql`select id, name, voen, closed_until from core.companies where tenant_id = ${ctx.tenantId} order by name`;
+}
+async function locations(sql, ctx) {
+  requireRole(ctx, "cashier");
+  return sql`select l.id, l.code, l.name, l.company_id, c.name as company from core.locations l
+    join core.companies c on c.id = l.company_id where l.tenant_id = ${ctx.tenantId} order by l.name`;
+}
+async function partners(sql, ctx) {
+  requireRole(ctx, "storekeeper");
+  return sql`select id, name, voen, kind from core.partners where tenant_id = ${ctx.tenantId} order by name`;
+}
+async function users(sql, ctx) {
+  requireRole(ctx, "owner");
+  return sql`select id, name, role from core.users where tenant_id = ${ctx.tenantId} order by name`;
+}
+async function warehouses(sql, ctx) {
+  requireRole(ctx, "cashier");
+  return sql`select w.id, w.name, w.kind, w.sales_default, w.company_id, c.name as company, w.location_id, l.name as location
+    from wh.warehouses w join core.companies c on c.id = w.company_id left join core.locations l on l.id = w.location_id
+    where w.tenant_id = ${ctx.tenantId} and w.kind <> 'transit' order by w.name`;
+}
+async function reasons(sql, ctx) {
+  requireRole(ctx, "cashier");
+  return sql`select id, code, name from wh.reasons where tenant_id = ${ctx.tenantId} order by name`;
+}
+async function items(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const term = (q.get("q") ?? "").trim().slice(0, 100);
+  const like = "%" + term.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const rows = await sql`
+    select i.id, i.code, i.name, i.kind, i.base_uom, coalesce(s.is_alcohol, false) as is_alcohol,
+      coalesce(s.track_expiry, false) as track_expiry,
+      coalesce((select json_agg(json_build_object('id', p.id, 'name', p.name, 'factor', p.factor::text) order by p.name)
+        from core.item_packs p where p.item_id = i.id), '[]') as packs,
+      coalesce((select json_agg(b.code order by b.code) from core.barcodes b where b.item_id = i.id), '[]') as barcodes,
+      exists (select 1 from wh.recipes r where r.item_id = i.id) as has_recipe
+    from core.items i left join wh.item_settings s on s.item_id = i.id
+    where i.tenant_id = ${ctx.tenantId}
+      and (${term} = '' or i.code ilike ${like} or i.name ilike ${like}
+        or exists (select 1 from core.barcodes b where b.item_id = i.id and b.code = ${term}))
+      and (${q.get("kind")}::text is null or i.kind = ${q.get("kind")}::text)
+    order by i.name limit ${limitOf(q, 200, 1000)}`;
+  return rows.map((r) => ({
+    ...r,
+    packs: typeof r.packs === "string" ? JSON.parse(r.packs) : r.packs,
+    barcodes: typeof r.barcodes === "string" ? JSON.parse(r.barcodes) : r.barcodes
+  }));
+}
+async function recipe(sql, ctx, itemId) {
+  requireRole(ctx, "cashier");
+  if (!isUuid4(itemId))
+    throw new HttpError(404, "not_found", "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const [r] = await sql`select r.id, r.valid_from, r.yield_qty from wh.recipes r
+    where r.tenant_id = ${ctx.tenantId} and r.item_id = ${itemId} and r.valid_from <= now()
+    order by r.valid_from desc limit 1`;
+  if (!r)
+    return null;
+  const lines = await sql`select i.code, i.name, i.base_uom, l.qty_net, l.qty_gross from wh.recipe_lines l
+    join core.items i on i.id = l.component_item_id where l.recipe_id = ${r.id} order by i.name`;
+  return { valid_from: r.valid_from, yield_qty: r.yield_qty, lines };
+}
+var DOC_TYPES = [
+  "receipt",
+  "write_off",
+  "transfer",
+  "transfer_receive",
+  "return_to_supplier",
+  "surplus",
+  "opening",
+  "sale",
+  "sale_return",
+  "count_adjust"
+];
+async function docList(sql, ctx, q, onlyId = null) {
+  requireRole(ctx, "cashier");
+  const type = q.get("type"), status = q.get("status"), wh = q.get("warehouse_id");
+  if (type && !DOC_TYPES.includes(type))
+    throw new HttpError(400, "bad_type", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0438\u043F \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u0430");
+  if (status && !["draft", "posted", "cancelled", "held"].includes(status))
+    throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
+  if (wh && !isUuid4(wh))
+    throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const before = q.get("before") ? Number(q.get("before")) : null;
+  if (before !== null && !Number.isSafeInteger(before))
+    throw new HttpError(400, "bad_cursor", "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u043A\u0443\u0440\u0441\u043E\u0440");
+  const seeCost = canSeeCost(ctx);
+  const rows = await sql`
+    select d.id, d.number, d.type, d.status, d.doc_date, d.source, d.external_id, d.order_ref,
+      wf.name as warehouse_from, wt.name as warehouse_to, d.warehouse_from as warehouse_from_id, d.warehouse_to as warehouse_to_id,
+      p.name as partner, r.name as reason, u.name as created_by,
+      (select count(*) from wh.doc_lines l where l.doc_id = d.id) as lines,
+      (select round(sum(l.price * l.qty))::bigint from wh.doc_lines l where l.doc_id = d.id) as total,
+      (d.type = 'transfer' and exists (select 1 from wh.docs x where x.base_doc_id = d.id
+        and x.type = 'transfer_receive' and x.status = 'posted')) as received
+    from wh.docs d left join wh.warehouses wf on wf.id = d.warehouse_from left join wh.warehouses wt on wt.id = d.warehouse_to
+    left join core.partners p on p.id = d.partner_id left join wh.reasons r on r.id = d.reason_id
+    left join core.users u on u.id = d.created_by
+    where d.tenant_id = ${ctx.tenantId}
+      and (${type}::text is null or d.type = ${type}::text)
+      and (${status}::text is null or d.status = ${status}::text)
+      and (${wh}::uuid is null or d.warehouse_from = ${wh}::uuid or d.warehouse_to = ${wh}::uuid)
+      and (${before}::bigint is null or d.number < ${before}::bigint)
+      and (${onlyId}::uuid is null or d.id = ${onlyId}::uuid)
+    order by d.number desc limit ${limitOf(q, 50, 200)}`;
+  return rows.map((d) => {
+    const { total, ...rest } = d;
+    return {
+      ...rest,
+      number: Number(d.number),
+      lines: Number(d.lines),
+      ...seeCost ? { total: total == null ? null : Number(total) } : {}
+    };
+  });
+}
+async function docGet(sql, ctx, id) {
+  requireRole(ctx, "cashier");
+  if (!isUuid4(id))
+    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const [d] = await docList(sql, ctx, new URLSearchParams({ limit: "1" }), id);
+  if (!d)
+    throw new HttpError(404, "not_found", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  const seeCost = canSeeCost(ctx);
+  const lines = await sql`
+    select l.line_no, l.item_id, i.code, i.name, i.base_uom, l.qty, l.qty_base, p.name as pack, l.price, l.amount,
+      l.lot_no, l.expires_at, l.return_to_stock,
+      (select coalesce(sum(m.cost), 0) from wh.moves m where m.line_id = l.id and m.reverses is null) as cost
+    from wh.doc_lines l join core.items i on i.id = l.item_id left join core.item_packs p on p.id = l.pack_id
+    where l.doc_id = ${id} order by l.line_no`;
+  return { ...d, lines: lines.map((l) => {
+    const { price, amount, cost, ...rest } = l;
+    const expires_at = l.expires_at instanceof Date ? l.expires_at.toISOString().slice(0, 10) : l.expires_at;
+    return { ...rest, expires_at, ...seeCost ? {
+      price: price == null ? null : Number(price),
+      sum: price == null ? null : mulDiv(Number(price), toMilli(l.qty), 1000),
+      amount: amount == null ? null : Number(amount),
+      cost: Number(cost)
+    } : {} };
+  }) };
+}
+async function countList(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const status = q.get("status");
+  if (status && !["open", "completed", "cancelled"].includes(status))
+    throw new HttpError(400, "bad_status", "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0441\u0442\u0430\u0442\u0443\u0441");
+  const rows = await sql`select c.id, c.status, c.blind, c.started_at, c.completed_at, c.warehouse_id, w.name as warehouse,
+      (select count(*) from wh.count_lines l where l.count_id = c.id) as counted_items
+    from wh.counts c join wh.warehouses w on w.id = c.warehouse_id
+    where c.tenant_id = ${ctx.tenantId} and (${status}::text is null or c.status = ${status}::text)
+    order by c.started_at desc limit ${limitOf(q, 50, 200)}`;
+  return rows.map((r) => ({ ...r, counted_items: Number(r.counted_items) }));
+}
+async function stockRules(sql, ctx, q) {
+  requireRole(ctx, "cashier");
+  const wh = q.get("warehouse_id");
+  if (wh && !isUuid4(wh))
+    throw new HttpError(400, "bad_warehouse", "\u0421\u043A\u043B\u0430\u0434 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D");
+  return sql`select r.warehouse_id, w.name as warehouse, r.item_id, i.code, i.name, r.min_qty, r.max_qty
+    from wh.stock_rules r join wh.warehouses w on w.id = r.warehouse_id join core.items i on i.id = r.item_id
+    where r.tenant_id = ${ctx.tenantId} and (${wh}::uuid is null or r.warehouse_id = ${wh}::uuid) order by w.name, i.name`;
+}
+
+// src/ui/app.html
+var app_default = `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>\u0421\u043A\u043B\u0430\u0434 QR ERP</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#1d2129;--muted:#6b7280;--line:#e5e7eb;--accent:#1f6feb;--accent2:#e8f0fe;--ok:#15803d;--okbg:#e7f6ec;--bad:#b42318;--badbg:#fdecea;--warn:#a15c07;--warnbg:#fff4e0;--r:10px}
+@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1e24;--text:#e6e8eb;--muted:#9aa3ae;--line:#2b313a;--accent:#5b9bff;--accent2:#1d2a40;--ok:#4ade80;--okbg:#14301f;--bad:#ff8a80;--badbg:#3a1a18;--warn:#fbbf24;--warnbg:#3a2a0c}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 14px calc(0px);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header .brand{font-weight:600}
+header .who{margin-left:auto;color:var(--muted);font-size:13px}
+nav{display:flex;gap:4px;overflow-x:auto;width:100%;padding-bottom:6px;scrollbar-width:none}
+nav::-webkit-scrollbar{display:none}
+nav button{border:0;background:none;color:var(--muted);padding:7px 11px;border-radius:999px;white-space:nowrap;font-size:14px;cursor:pointer}
+nav button.on{background:var(--accent2);color:var(--accent);font-weight:600}
+main{max-width:1100px;margin:0 auto;padding:14px 12px 80px}
+h1{font-size:20px;margin:4px 0 12px}
+h2{font-size:16px;margin:18px 0 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.row>label{flex:1 1 180px}
+label{display:block;font-size:13px;color:var(--muted)}
+label>input,label>select,label>textarea{margin-top:4px}
+input,select,textarea{width:100%;font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-height:40px}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:transparent}
+input[type=checkbox]{width:auto;min-height:0;margin-right:6px}
+.check{display:flex;align-items:center;color:var(--text);font-size:14px;padding:8px 0}
+button.b{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:9px 14px;min-height:40px;cursor:pointer}
+button.b.p{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.b.d{color:var(--bad);border-color:var(--bad)}
+button.b.s{padding:5px 10px;min-height:32px;font-size:13px}
+button.b:disabled{opacity:.5;cursor:default}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;padding:8px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.click{cursor:pointer}
+tr.click:hover td{background:var(--accent2)}
+.muted{color:var(--muted)}
+.small{font-size:13px}
+.tag{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;background:var(--line);color:var(--text);white-space:nowrap}
+.tag.ok{background:var(--okbg);color:var(--ok)}.tag.bad{background:var(--badbg);color:var(--bad)}.tag.warn{background:var(--warnbg);color:var(--warn)}
+.msg{padding:10px 12px;border-radius:8px;margin:10px 0;font-size:14px}
+.msg.bad{background:var(--badbg);color:var(--bad)}.msg.ok{background:var(--okbg);color:var(--ok)}.msg.warn{background:var(--warnbg);color:var(--warn)}
+.pick{position:relative}
+.pick .list{position:absolute;left:0;right:0;top:100%;z-index:4;background:var(--card);border:1px solid var(--line);border-radius:8px;margin-top:2px;max-height:260px;overflow:auto;box-shadow:0 6px 24px rgba(0,0,0,.12)}
+.pick .list div{padding:9px 10px;cursor:pointer;border-bottom:1px solid var(--line)}
+.pick .list div:hover,.pick .list div.on{background:var(--accent2)}
+.lines .ln{display:grid;grid-template-columns:1fr 110px 110px 110px 36px;gap:8px;align-items:end;padding:10px 0;border-bottom:1px solid var(--line)}
+.lines .ln .nm{font-weight:500}
+@media (max-width:640px){.lines .ln{grid-template-columns:1fr 1fr;}.lines .ln .nm{grid-column:1/-1}}
+.empty{color:var(--muted);padding:18px 0;text-align:center}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:10px 16px;border-radius:999px;font-size:14px;z-index:20;max-width:92vw}
+.login{max-width:420px;margin:12vh auto 0}
+.kpi{display:flex;gap:10px;flex-wrap:wrap}.kpi div{flex:1 1 140px;background:var(--bg);border-radius:8px;padding:10px}.kpi b{display:block;font-size:18px}
+video{width:100%;max-height:260px;border-radius:8px;background:#000}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+"use strict";
+// ---------- \u043E\u0441\u043D\u043E\u0432\u0430 ----------
+const API = location.origin;
+const TOKEN_KEY = "qrerp_token";
+let TOKEN = localStorage.getItem(TOKEN_KEY) || "";
+let ME = null, META = null;
+const cache = {};
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "value") el.value = v;
+    else if (k === "checked" || k === "disabled" || k === "selected") el[k] = !!v;
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+  return el;
+}
+// append \u0438 replaceChildren \u043F\u0440\u043E\u043F\u0443\u0441\u043A\u0430\u044E\u0442 \u043F\u0443\u0441\u0442\u044B\u0435 \u0447\u0430\u0441\u0442\u0438 (null, false) \u0438 \u0440\u0430\u0441\u043A\u0440\u044B\u0432\u0430\u044E\u0442 \u0432\u043B\u043E\u0436\u0435\u043D\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438, \u043A\u0430\u043A h()
+const clean = (kids) => kids.flat(Infinity).filter((k) => k != null && k !== false);
+for (const m of ["append", "replaceChildren", "prepend"]) { const orig = Element.prototype[m]; Element.prototype[m] = function (...k) { return orig.apply(this, clean(k)); }; }
+const $ = (s, root = document) => root.querySelector(s);
+function toast(t) { const el = h("div", { class: "toast" }, t); document.body.append(el); setTimeout(() => el.remove(), 2600); }
+
+class ApiError extends Error { constructor(status, data) { super(data?.message || ("\u041E\u0448\u0438\u0431\u043A\u0430 " + status)); this.status = status; this.data = data; } }
+async function api(method, path, body) {
+  const res = await fetch(API + path, { method, headers: { authorization: "Bearer " + TOKEN, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const ct = res.headers.get("content-type") || "";
+  if (!ct.includes("json")) { if (!res.ok) throw new ApiError(res.status, null); return res; }
+  const data = await res.json();
+  if (res.status === 401) { if (ME) logout(); throw new ApiError(401, data); }
+  if (!res.ok) throw new ApiError(res.status, data);
+  return data;
+}
+const get = (p) => api("GET", p), post = (p, b) => api("POST", p, b ?? {}), put = (p, b) => api("PUT", p, b);
+async function download(path) {
+  const res = await fetch(API + path, { headers: { authorization: "Bearer " + TOKEN } });
+  if (!res.ok) { let m = "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043A\u0430\u0447\u0430\u0442\u044C"; try { m = (await res.json()).message; } catch {} throw new Error(m); }
+  const name = (res.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "file";
+  const url = URL.createObjectURL(await res.blob());
+  const a = h("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+function errBox(e) {
+  const box = h("div", { class: "msg bad" }, e.message || String(e));
+  const det = e.data?.details;
+  if (Array.isArray(det) && det.length) box.append(h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u041B\u0438\u0441\u0442"), h("th", {}, "\u0421\u0442\u0440\u043E\u043A\u0430"), h("th", {}, "\u041E\u0448\u0438\u0431\u043A\u0430")),
+    det.map((d) => h("tr", {}, h("td", {}, d.sheet), h("td", {}, d.row), h("td", {}, d.message))))));
+  return box;
+}
+async function guard(btn, fn) {
+  if (btn) btn.disabled = true;
+  try { return await fn(); } catch (e) { if (e.status !== 401) { const host = btn?.closest(".card") || $("main"); host.querySelectorAll(":scope > .msg.bad").forEach((x) => x.remove()); host.append(errBox(e)); } }
+  finally { if (btn) btn.disabled = false; }
+}
+
+// ---------- \u0447\u0438\u0441\u043B\u0430 \u0438 \u0434\u0430\u0442\u044B ----------
+const RANK = { device: 0, cashier: 1, storekeeper: 2, manager: 3, owner: 4 };
+const can = (role) => ME && RANK[ME.role] >= RANK[role];
+const ROLE = { owner: "\u0412\u043B\u0430\u0434\u0435\u043B\u0435\u0446", manager: "\u0423\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0449\u0438\u0439", storekeeper: "\u041A\u043B\u0430\u0434\u043E\u0432\u0449\u0438\u043A", cashier: "\u041A\u0430\u0441\u0441\u0438\u0440", device: "\u041A\u0430\u0441\u0441\u0430 (\u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E)" };
+const KIND = { goods: "\u0422\u043E\u0432\u0430\u0440", ingredient: "\u0418\u043D\u0433\u0440\u0435\u0434\u0438\u0435\u043D\u0442", semi: "\u041F\u043E\u043B\u0443\u0444\u0430\u0431\u0440\u0438\u043A\u0430\u0442", dish: "\u0411\u043B\u044E\u0434\u043E", service: "\u0423\u0441\u043B\u0443\u0433\u0430", consumable: "\u0420\u0430\u0441\u0445\u043E\u0434\u043D\u0438\u043A", tare: "\u0422\u0430\u0440\u0430", kit: "\u041D\u0430\u0431\u043E\u0440" };
+const WH_KIND = { store: "\u041C\u0430\u0433\u0430\u0437\u0438\u043D", bar: "\u0411\u0430\u0440", kitchen: "\u041A\u0443\u0445\u043D\u044F", central: "\u0426\u0435\u043D\u0442\u0440\u0430\u043B\u044C\u043D\u044B\u0439", van: "\u041C\u0430\u0448\u0438\u043D\u0430", employee: "\u0423 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0430", transit: "\u0412 \u043F\u0443\u0442\u0438" };
+const DOC = { receipt: "\u041F\u0440\u0438\u0451\u043C\u043A\u0430", write_off: "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435", transfer: "\u041F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u0435", transfer_receive: "\u041F\u0440\u0438\u0451\u043C \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u044F", return_to_supplier: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0443",
+  surplus: "\u0418\u0437\u043B\u0438\u0448\u043A\u0438", opening: "\u041D\u0430\u0447\u0430\u043B\u044C\u043D\u044B\u0435 \u043E\u0441\u0442\u0430\u0442\u043A\u0438", sale: "\u041F\u0440\u043E\u0434\u0430\u0436\u0430", sale_return: "\u0412\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u043A\u0443\u043F\u0430\u0442\u0435\u043B\u044F", count_adjust: "\u0418\u0442\u043E\u0433 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438" };
+const STATUS = { draft: ["\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A", "warn"], posted: ["\u041F\u0440\u043E\u0432\u0435\u0434\u0451\u043D", "ok"], cancelled: ["\u041E\u0442\u043C\u0435\u043D\u0451\u043D", "bad"], held: ["\u041E\u0442\u043B\u043E\u0436\u0435\u043D", "warn"], open: ["\u0418\u0434\u0451\u0442", "warn"], completed: ["\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430", "ok"] };
+const tag = (s) => { const [t, c] = STATUS[s] || [s, ""]; return h("span", { class: "tag " + c }, t); };
+function normQty(v) { return String(v ?? "").trim().replace(",", ".").replace(/\\s/g, ""); }
+function qty(v) { if (v == null || v === "") return ""; const n = Number(v); return Number.isFinite(n) ? n.toLocaleString("ru-RU", { maximumFractionDigits: 3 }) : String(v); }
+function money(q) { if (q == null || q === "") return ""; return (Number(q) / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " \u20BC"; }
+function toQepik(v) { const s = normQty(v).replace(/\u20BC|azn|man/gi, ""); if (!s) return undefined; if (!/^\\d+(\\.\\d{1,2})?$/.test(s)) throw new Error("\u0426\u0435\u043D\u0430: \u0447\u0438\u0441\u043B\u043E \u0441 \u0434\u0432\u0443\u043C\u044F \u0437\u043D\u0430\u043A\u0430\u043C\u0438 \u043F\u043E\u0441\u043B\u0435 \u0437\u0430\u043F\u044F\u0442\u043E\u0439, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 3.50"); return Math.round(Number(s) * 100); }
+function date(v) { if (!v) return ""; const d = new Date(v); return isNaN(d) ? String(v) : d.toLocaleDateString("ru-RU"); }
+function dt(v) { if (!v) return ""; const d = new Date(v); return isNaN(d) ? String(v) : d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }); }
+const today = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+const dayStart = (d) => new Date(d + "T00:00:00").toISOString();
+const dayEnd = (d) => new Date(d + "T23:59:59.999").toISOString();
+
+async function load(key, path, force) { if (force || !cache[key]) cache[key] = await get(path); return cache[key]; }
+const warehouses = (f) => load("wh", "/api/wh/v1/warehouses", f);
+function whSelect(list, value, opts = {}) {
+  return h("select", { name: opts.name || "warehouse_id", required: opts.required },
+    opts.all ? h("option", { value: "" }, opts.all) : (opts.required ? h("option", { value: "" }, "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434") : null),
+    list.map((w) => h("option", { value: w.id, selected: w.id === value }, w.name + (w.location ? " \xB7 " + w.location : ""))));
+}
+function field(label, input) { return h("label", {}, label, input); }
+
+// ---------- \u0432\u044B\u0431\u043E\u0440 \u0442\u043E\u0432\u0430\u0440\u0430 ----------
+function itemPicker(onPick, placeholder = "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435, \u043A\u043E\u0434 \u0438\u043B\u0438 \u0448\u0442\u0440\u0438\u0445\u043A\u043E\u0434") {
+  const input = h("input", { type: "search", placeholder, autocomplete: "off", enterkeyhint: "search" });
+  const list = h("div", { class: "list", hidden: true });
+  let timer, found = [], active = 0;
+  const close = () => { list.hidden = true; list.replaceChildren(); };
+  const choose = (it, pack, q) => { onPick(it, pack, q); input.value = ""; close(); input.focus(); };
+  async function search() {
+    const term = input.value.trim();
+    if (!term) return close();
+    found = await get("/api/core/v1/items?limit=20&q=" + encodeURIComponent(term));
+    active = 0;
+    list.replaceChildren(...(found.length ? found.map((it, i) => h("div", { class: i === 0 ? "on" : "", onmousedown: (e) => { e.preventDefault(); choose(it); } },
+      it.name, " ", h("span", { class: "muted small" }, it.code + " \xB7 " + it.base_uom))) : [h("div", { class: "muted" }, "\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E")]));
+    list.hidden = false;
+  }
+  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => search().catch(() => {}), 200); });
+  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("keydown", async (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); if (!found.length) return; active = (active + (e.key === "ArrowDown" ? 1 : found.length - 1)) % found.length; [...list.children].forEach((c, i) => c.classList.toggle("on", i === active)); }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const term = input.value.trim(); if (!term) return;
+      if (/^\\d{6,14}$/.test(term)) { // \u0448\u0442\u0440\u0438\u0445\u043A\u043E\u0434 \u0441\u043E \u0441\u043A\u0430\u043D\u0435\u0440\u0430
+        try { const b = await get("/api/wh/v1/barcodes/" + encodeURIComponent(term));
+          const it = (await get("/api/core/v1/items?limit=50&q=" + encodeURIComponent(b.code))).find((x) => x.id === b.item_id);
+          if (it) return choose(it, it.packs.find((p) => p.id === b.pack_id), b.qty);
+        } catch (err) { if (err.status !== 404) throw err; }
+      }
+      clearTimeout(timer); await search();
+      if (found[active]) choose(found[active]);
+    }
+  });
+  const scan = "BarcodeDetector" in window ? h("button", { type: "button", class: "b s", title: "\u0421\u043A\u0430\u043D\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u043A\u0430\u043C\u0435\u0440\u043E\u0439", onclick: () => scanCamera((code) => { input.value = code; input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" })); }) }, "\u041A\u0430\u043C\u0435\u0440\u0430") : null;
+  return h("div", { class: "row" }, h("div", { class: "pick", style: "flex:1 1 220px" }, input, list), scan);
+}
+async function scanCamera(onCode) {
+  let stream;
+  const video = h("video", { autoplay: true, playsinline: true, muted: true });
+  const box = h("div", { class: "card" }, h("div", { class: "row" }, h("b", {}, "\u041D\u0430\u0432\u0435\u0434\u0438\u0442\u0435 \u043A\u0430\u043C\u0435\u0440\u0443 \u043D\u0430 \u0448\u0442\u0440\u0438\u0445\u043A\u043E\u0434"), h("button", { class: "b s", style: "margin-left:auto", onclick: stop }, "\u0417\u0430\u043A\u0440\u044B\u0442\u044C")), video);
+  function stop() { stream?.getTracks().forEach((t) => t.stop()); box.remove(); }
+  $("main").prepend(box);
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    video.srcObject = stream;
+    const det = new BarcodeDetector({ formats: ["ean_13", "ean_8", "code_128", "upc_a", "upc_e", "qr_code"] });
+    const tick = async () => { if (!box.isConnected) return; try { const r = await det.detect(video); if (r[0]) { stop(); return onCode(r[0].rawValue); } } catch {} requestAnimationFrame(tick); };
+    tick();
+  } catch (e) { stop(); toast("\u041A\u0430\u043C\u0435\u0440\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430"); }
+}
+
+// ---------- \u043A\u0430\u0440\u043A\u0430\u0441 ----------
+const PAGES = [
+  ["stock", "\u041E\u0441\u0442\u0430\u0442\u043A\u0438", "cashier"], ["docs", "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B", "cashier"], ["counts", "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F", "cashier"],
+  ["reports", "\u041E\u0442\u0447\u0451\u0442\u044B", "cashier"], ["catalog", "\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438", "storekeeper"], ["import", "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel", "manager"], ["users", "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438", "owner"],
+];
+function logout() { TOKEN = ""; ME = null; localStorage.removeItem(TOKEN_KEY); for (const k in cache) delete cache[k]; render(); }
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+window.addEventListener("hashchange", route);
+
+async function render() {
+  const app = $("#app");
+  if (!TOKEN) return app.replaceChildren(loginView());
+  try { ME = ME || await get("/api/core/v1/me"); META = META || await get("/api/wh/v1/reports-meta"); }
+  catch (e) { if (e.status === 401) return; return app.replaceChildren(h("main", {}, errBox(e))); }
+  app.replaceChildren(
+    h("header", {}, h("span", { class: "brand" }, "\u0421\u043A\u043B\u0430\u0434 \xB7 " + ME.tenant), h("span", { class: "who" }, ME.name + " \xB7 " + (ROLE[ME.role] || ME.role) + " \xB7 ",
+      h("a", { href: "#", onclick: (e) => { e.preventDefault(); logout(); } }, "\u0412\u044B\u0439\u0442\u0438")),
+      h("nav", {}, PAGES.filter((p) => can(p[2])).map(([id, title]) => h("button", { "data-p": id, onclick: () => go("#" + id) }, title)))),
+    h("main", {}));
+  route();
+}
+function loginView() {
+  const inp = h("input", { type: "password", autocomplete: "current-password", placeholder: "\u0422\u043E\u043A\u0435\u043D \u0434\u043E\u0441\u0442\u0443\u043F\u0430" });
+  const card = h("div", { class: "card login" }, h("h1", {}, "\u0421\u043A\u043B\u0430\u0434 QR ERP"),
+    h("p", { class: "muted small" }, "\u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0441 \u0442\u043E\u043A\u0435\u043D\u043E\u043C \u0434\u043E\u0441\u0442\u0443\u043F\u0430. \u0412\u043B\u0430\u0434\u0435\u043B\u0435\u0446 \u043F\u043E\u043B\u0443\u0447\u0430\u0435\u0442 \u0435\u0433\u043E \u043F\u0440\u0438 \u0441\u043E\u0437\u0434\u0430\u043D\u0438\u0438 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430, \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438 \u2014 \u0432 \u0440\u0430\u0437\u0434\u0435\u043B\u0435 \xAB\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438\xBB."),
+    h("form", { onsubmit: async (e) => { e.preventDefault(); TOKEN = inp.value.trim(); if (!TOKEN) return;
+      try { ME = await get("/api/core/v1/me"); localStorage.setItem(TOKEN_KEY, TOKEN); render(); }
+      catch (err) { TOKEN = ""; card.querySelectorAll(".msg").forEach((x) => x.remove()); card.append(h("div", { class: "msg bad" }, err.status === 401 ? "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D" : err.message)); } } },
+      field("\u0422\u043E\u043A\u0435\u043D", inp), h("div", { class: "actions" }, h("button", { class: "b p", type: "submit" }, "\u0412\u043E\u0439\u0442\u0438"))));
+  return card;
+}
+async function route() {
+  if (!ME) return;
+  const [page, arg] = (location.hash.slice(1) || "stock").split("/");
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.p === page || (page === "doc" && b.dataset.p === "docs") || (page === "count" && b.dataset.p === "counts")));
+  const main = $("main"); if (!main) return;
+  main.replaceChildren(h("div", { class: "muted" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026"));
+  const views = { stock: stockView, docs: docsView, doc: docView, newdoc: newDocView, counts: countsView, count: countView, reports: reportsView, catalog: catalogView, import: importView, users: usersView };
+  try { const v = await (views[page] || stockView)(arg ? decodeURIComponent(arg) : undefined); main.replaceChildren(...[v].flat(Infinity).filter((x) => x != null && x !== false)); window.scrollTo(0, 0); }
+  catch (e) { if (e.status !== 401) main.replaceChildren(errBox(e)); }
+}
+
+// ---------- \u043E\u0441\u0442\u0430\u0442\u043A\u0438 ----------
+async function stockView() {
+  const whs = await warehouses();
+  const sel = whSelect(whs, sessionStorage.getItem("wh") || "", { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" });
+  const filter = h("input", { type: "search", placeholder: "\u0424\u0438\u043B\u044C\u0442\u0440 \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E \u0438\u043B\u0438 \u043A\u043E\u0434\u0443" });
+  const out = h("div", {});
+  let rows = [], items = {};
+  async function loadRows() {
+    sessionStorage.setItem("wh", sel.value);
+    out.replaceChildren(h("div", { class: "muted" }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430\u2026"));
+    const [stock, its] = await Promise.all([get("/api/wh/v1/stock" + (sel.value ? "?warehouse_id=" + sel.value : "")), load("items", "/api/core/v1/items?limit=1000")]);
+    items = Object.fromEntries(its.map((i) => [i.id, i])); rows = stock; draw();
+  }
+  function draw() {
+    const f = filter.value.trim().toLowerCase();
+    const whName = Object.fromEntries(whs.map((w) => [w.id, w.name]));
+    const list = rows.filter((r) => !f || r.code.toLowerCase().includes(f) || (items[r.item_id]?.name || "").toLowerCase().includes(f));
+    const total = list.reduce((s, r) => s + (r.cost || 0), 0);
+    out.replaceChildren(
+      ME.can_see_cost ? h("div", { class: "kpi" }, h("div", {}, h("span", { class: "muted small" }, "\u041F\u043E\u0437\u0438\u0446\u0438\u0439"), h("b", {}, list.length)), h("div", {}, h("span", { class: "muted small" }, "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C \u043E\u0441\u0442\u0430\u0442\u043A\u0430"), h("b", {}, money(total)))) : null,
+      list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), sel.value ? null : h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", { class: "n" }, "\u041E\u0441\u0442\u0430\u0442\u043E\u043A"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
+        list.map((r) => { const it = items[r.item_id] || {}; const neg = Number(r.qty) < 0;
+          return h("tr", { class: "click", onclick: () => go("#reports/item-card?item=" + encodeURIComponent(r.code) + (sel.value ? "&warehouse_id=" + sel.value : "")) },
+            h("td", {}, it.name || r.code, h("div", { class: "muted small" }, r.code)), sel.value ? null : h("td", {}, whName[r.warehouse_id] || ""),
+            h("td", { class: "n" }, h("span", { class: neg ? "tag bad" : "" }, qty(r.qty) + " " + (it.base_uom || ""))), ME.can_see_cost ? h("td", { class: "n" }, money(r.cost)) : null); })))
+        : h("div", { class: "empty" }, rows.length ? "\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E" : "\u041D\u0430 \u0441\u043A\u043B\u0430\u0434\u0435 \u043F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435\u0442"));
+  }
+  sel.addEventListener("change", () => guard(null, loadRows)); filter.addEventListener("input", draw);
+  await loadRows();
+  return [h("h1", {}, "\u041E\u0441\u0442\u0430\u0442\u043A\u0438"), h("div", { class: "card" }, h("div", { class: "row" }, field("\u0421\u043A\u043B\u0430\u0434", sel), field("\u041F\u043E\u0438\u0441\u043A", filter)), h("p", { class: "muted small" }, "\u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 \u0442\u043E\u0432\u0430\u0440, \u0447\u0442\u043E\u0431\u044B \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0435\u0433\u043E \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0443 \u0434\u0432\u0438\u0436\u0435\u043D\u0438\u044F.")), h("div", { class: "card" }, out)];
+}
+
+// ---------- \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B ----------
+const CREATE_TYPES = [["receipt", "storekeeper"], ["write_off", "storekeeper"], ["transfer", "storekeeper"], ["return_to_supplier", "storekeeper"], ["surplus", "storekeeper"], ["opening", "storekeeper"]];
+async function docsView() {
+  const whs = await warehouses();
+  const fType = h("select", {}, h("option", { value: "" }, "\u0412\u0441\u0435 \u0442\u0438\u043F\u044B"), Object.entries(DOC).map(([k, v]) => h("option", { value: k }, v)));
+  const fStatus = h("select", {}, h("option", { value: "" }, "\u0412\u0441\u0435 \u0441\u0442\u0430\u0442\u0443\u0441\u044B"), ["draft", "posted", "cancelled", "held"].map((k) => h("option", { value: k }, STATUS[k][0])));
+  const fWh = whSelect(whs, "", { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" });
+  const out = h("div", {}); let last = null;
+  async function loadDocs(more) {
+    const q = new URLSearchParams({ limit: "50" });
+    if (fType.value) q.set("type", fType.value); if (fStatus.value) q.set("status", fStatus.value); if (fWh.value) q.set("warehouse_id", fWh.value);
+    if (more && last) q.set("before", String(last));
+    const rows = await get("/api/wh/v1/docs?" + q);
+    if (!more) out.replaceChildren();
+    if (!rows.length && !more) return out.append(h("div", { class: "empty" }, "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u043E\u0432 \u043D\u0435\u0442"));
+    last = rows.at(-1)?.number;
+    const tbl = h("table", {}, more ? null : h("tr", {}, h("th", {}, "\u2116"), h("th", {}, "\u0414\u0430\u0442\u0430"), h("th", {}, "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442"), h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", {}, "\u0421\u0442\u0430\u0442\u0443\u0441"), ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0443\u043C\u043C\u0430") : null),
+      rows.map((d) => h("tr", { class: "click", onclick: () => go("#doc/" + d.id) }, h("td", {}, d.number), h("td", {}, date(d.doc_date)),
+        h("td", {}, DOC[d.type] || d.type, h("div", { class: "muted small" }, [d.partner, d.reason, d.external_id].filter(Boolean).join(" \xB7 "))),
+        h("td", {}, [d.warehouse_from, d.warehouse_to].filter(Boolean).join(" \u2192 ")),
+        h("td", {}, tag(d.status), d.type === "transfer" && d.status === "posted" ? h("div", { class: "small muted" }, d.received ? "\u043F\u0440\u0438\u043D\u044F\u0442\u043E" : "\u0432 \u043F\u0443\u0442\u0438") : null),
+        ME.can_see_cost ? h("td", { class: "n" }, d.total != null ? money(d.total) : "") : null)));
+    out.querySelector(".more")?.remove();
+    out.append(h("div", { class: "tw" }, tbl));
+    if (rows.length === 50) out.append(h("div", { class: "actions more" }, h("button", { class: "b", onclick: (e) => guard(e.target, () => loadDocs(true)) }, "\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u0435\u0449\u0451")));
+  }
+  [fType, fStatus, fWh].forEach((s) => s.addEventListener("change", () => guard(null, () => loadDocs(false))));
+  await loadDocs(false);
+  return [h("h1", {}, "\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B"),
+    can("storekeeper") ? h("div", { class: "card" }, h("div", { class: "actions", style: "margin-top:0" }, CREATE_TYPES.filter(([, r]) => can(r)).map(([t]) => h("button", { class: "b" + (t === "receipt" ? " p" : ""), onclick: () => go("#newdoc/" + t) }, DOC[t])))) : null,
+    h("div", { class: "card" }, h("div", { class: "row" }, field("\u0422\u0438\u043F", fType), field("\u0421\u0442\u0430\u0442\u0443\u0441", fStatus), field("\u0421\u043A\u043B\u0430\u0434", fWh)), out)];
+}
+
+async function newDocView(type) {
+  if (!DOC[type]) type = "receipt";
+  const whs = await warehouses();
+  const needFrom = ["write_off", "transfer", "return_to_supplier"].includes(type), needTo = ["receipt", "transfer", "surplus", "opening"].includes(type);
+  const needPartner = type === "receipt" || type === "return_to_supplier", needReason = type === "write_off";
+  const withPrice = ["receipt", "opening", "surplus"].includes(type), priceRequired = type === "receipt";
+  const [partners, reasons] = await Promise.all([needPartner ? load("partners", "/api/core/v1/partners") : [], needReason ? load("reasons", "/api/wh/v1/reasons") : []]);
+  const saved = sessionStorage.getItem("wh") || "";
+  const from = needFrom ? whSelect(whs, saved, { required: true, name: "from" }) : null;
+  const to = needTo ? whSelect(whs, type === "transfer" ? "" : saved, { required: true, name: "to" }) : null;
+  const partner = needPartner ? h("select", {}, h("option", { value: "" }, "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430"), partners.map((p) => h("option", { value: p.id }, p.name))) : null;
+  const reason = needReason ? h("select", {}, h("option", { value: "" }, "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u0438\u0447\u0438\u043D\u0443"), reasons.map((r) => h("option", { value: r.code }, r.name))) : null;
+  const docDate = h("input", { type: "date", value: today(), max: today() });
+  const orderRef = h("input", { placeholder: "\u041D\u043E\u043C\u0435\u0440 \u043D\u0430\u043A\u043B\u0430\u0434\u043D\u043E\u0439 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430" });
+  const lines = []; const box = h("div", { class: "lines" }); const totalEl = h("div", { class: "muted" });
+  function addLine(it, pack, q) {
+    const ex = lines.find((l) => l.item.id === it.id && (l.pack?.id || null) === (pack?.id || null));
+    if (ex && !q) { ex.qty.value = String(Number(normQty(ex.qty.value) || 0) + 1); ex.qty.focus(); recalc(); return; }
+    const l = { item: it, pack, qty: h("input", { inputmode: "decimal", value: q ?? "1" }), price: h("input", { inputmode: "decimal", placeholder: priceRequired ? "\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E" : "" }),
+      packSel: h("select", {}, h("option", { value: "" }, it.base_uom), it.packs.map((p) => h("option", { value: p.id, selected: p.id === pack?.id }, p.name + " (" + qty(p.factor) + " " + it.base_uom + ")"))),
+      lot: h("input", { placeholder: "\u041F\u0430\u0440\u0442\u0438\u044F" }), exp: h("input", { type: "date" }) };
+    l.packSel.addEventListener("change", () => { l.pack = it.packs.find((p) => p.id === l.packSel.value); });
+    [l.qty, l.price].forEach((x) => x.addEventListener("input", recalc));
+    l.el = h("div", { class: "ln" }, h("div", { class: "nm" }, it.name, h("div", { class: "muted small" }, it.code)),
+      field("\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E", l.qty), field("\u0415\u0434\u0438\u043D\u0438\u0446\u0430", l.packSel), withPrice ? field("\u0426\u0435\u043D\u0430 \u0437\u0430 \u0435\u0434., \u20BC", l.price) : h("span"),
+      h("button", { type: "button", class: "b s d", title: "\u0423\u0431\u0440\u0430\u0442\u044C \u0441\u0442\u0440\u043E\u043A\u0443", onclick: () => { lines.splice(lines.indexOf(l), 1); l.el.remove(); recalc(); } }, "\xD7"),
+      it.track_expiry && withPrice ? h("div", { class: "row", style: "grid-column:1/-1" }, field("\u041F\u0430\u0440\u0442\u0438\u044F", l.lot), field("\u0413\u043E\u0434\u0435\u043D \u0434\u043E", l.exp)) : null);
+    lines.push(l); box.append(l.el); l.qty.focus(); l.qty.select(); recalc();
+  }
+  function recalc() {
+    if (!withPrice) return totalEl.replaceChildren(lines.length ? "\u0421\u0442\u0440\u043E\u043A: " + lines.length : "");
+    let sum = 0; for (const l of lines) { const p = Number(normQty(l.price.value)), q = Number(normQty(l.qty.value)); if (p && q) sum += p * q * 100; }
+    totalEl.replaceChildren("\u0421\u0442\u0440\u043E\u043A: " + lines.length + (sum ? " \xB7 \u0421\u0443\u043C\u043C\u0430: " + money(Math.round(sum)) : ""));
+  }
+  const card = h("div", { class: "card" });
+  async function save(postIt, btn) {
+    await guard(btn, async () => {
+      if (!lines.length) throw new Error("\u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0445\u043E\u0442\u044F \u0431\u044B \u043E\u0434\u0438\u043D \u0442\u043E\u0432\u0430\u0440");
+      const body = { type, doc_date: docDate.value === today() ? undefined : new Date(docDate.value + "T12:00:00").toISOString(), lines: [] };
+      if (from) { if (!from.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434-\u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u044C"); body.warehouse_from = from.value; }
+      if (to) { if (!to.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434-\u043F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u044C"); body.warehouse_to = to.value; }
+      if (partner) { if (!partner.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0430"); body.partner_id = partner.value; }
+      if (reason) { if (!reason.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u043F\u0440\u0438\u0447\u0438\u043D\u0443 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F"); body.reason = reason.value; }
+      if (orderRef.value.trim()) body.order_ref = orderRef.value.trim();
+      for (const l of lines) {
+        const line = { item: l.item.id, qty: normQty(l.qty.value) };
+        if (!line.qty || !(Number(line.qty) > 0)) throw new Error("\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0434\u043B\u044F \xAB" + l.item.name + "\xBB \u0434\u043E\u043B\u0436\u043D\u043E \u0431\u044B\u0442\u044C \u0431\u043E\u043B\u044C\u0448\u0435 \u043D\u0443\u043B\u044F");
+        if (l.pack) line.pack_id = l.pack.id;
+        if (withPrice) { const p = toQepik(l.price.value); if (p === undefined && priceRequired) throw new Error("\u0423\u043A\u0430\u0436\u0438\u0442\u0435 \u0446\u0435\u043D\u0443 \u0434\u043B\u044F \xAB" + l.item.name + "\xBB"); if (p !== undefined) line.price = p; }
+        if (l.lot.value.trim()) line.lot_no = l.lot.value.trim(); if (l.exp.value) line.expires_at = l.exp.value;
+        body.lines.push(line);
+      }
+      const d = await post("/api/wh/v1/docs", body);
+      if (postIt) { try { await post("/api/wh/v1/docs/" + d.id + "/post"); toast("\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u2116" + d.number + " \u043F\u0440\u043E\u0432\u0435\u0434\u0451\u043D"); }
+        catch (e) { toast("\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D, \u043D\u043E \u043D\u0435 \u043F\u0440\u043E\u0432\u0435\u0434\u0451\u043D"); go("#doc/" + d.id); throw e; } }
+      else toast("\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A \u2116" + d.number + " \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D");
+      if (from) sessionStorage.setItem("wh", from.value); else if (to && type !== "transfer") sessionStorage.setItem("wh", to.value);
+      go("#doc/" + d.id);
+    });
+  }
+  card.append(h("div", { class: "row" }, from ? field(type === "transfer" ? "\u041E\u0442\u043A\u0443\u0434\u0430" : "\u0421\u043A\u043B\u0430\u0434", from) : null, to ? field(type === "transfer" ? "\u041A\u0443\u0434\u0430" : "\u0421\u043A\u043B\u0430\u0434", to) : null,
+      partner ? field("\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A", partner) : null, reason ? field("\u041F\u0440\u0438\u0447\u0438\u043D\u0430", reason) : null, field("\u0414\u0430\u0442\u0430", docDate), needPartner ? field("\u041D\u0430\u043A\u043B\u0430\u0434\u043D\u0430\u044F", orderRef) : null),
+    needPartner && !partners.length ? h("div", { class: "msg warn" }, "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0438\u0445 \u0432 \u0440\u0430\u0437\u0434\u0435\u043B\u0435 \xAB\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438\xBB.") : null,
+    needReason && !reasons.length ? h("div", { class: "msg warn" }, "\u041F\u0440\u0438\u0447\u0438\u043D \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u043F\u043E\u043A\u0430 \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0438\u0445 \u0432 \u0440\u0430\u0437\u0434\u0435\u043B\u0435 \xAB\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438\xBB.") : null,
+    h("h2", {}, "\u0422\u043E\u0432\u0430\u0440\u044B"), h("p", { class: "muted small" }, "\u041D\u0430\u0439\u0434\u0438\u0442\u0435 \u0442\u043E\u0432\u0430\u0440 \u043F\u043E \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u044E \u0438\u043B\u0438 \u043E\u0442\u0441\u043A\u0430\u043D\u0438\u0440\u0443\u0439\u0442\u0435 \u0448\u0442\u0440\u0438\u0445\u043A\u043E\u0434: \u0441\u043A\u0430\u043D\u0435\u0440 \u0432\u0432\u043E\u0434\u0438\u0442 \u043A\u043E\u0434 \u0438 \u043D\u0430\u0436\u0438\u043C\u0430\u0435\u0442 Enter."),
+    itemPicker(addLine), box, totalEl,
+    h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => save(true, e.target) }, "\u041F\u0440\u043E\u0432\u0435\u0441\u0442\u0438"), h("button", { class: "b", onclick: (e) => save(false, e.target) }, "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A"),
+      h("button", { class: "b", onclick: () => history.back() }, "\u041E\u0442\u043C\u0435\u043D\u0430")),
+    type === "write_off" && !can("manager") ? h("p", { class: "muted small" }, "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0449\u0438\u0439 \u0438\u043B\u0438 \u0432\u043B\u0430\u0434\u0435\u043B\u0435\u0446. \u0412\u044B \u043C\u043E\u0436\u0435\u0442\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A.") : null);
+  return [h("h1", {}, "\u041D\u043E\u0432\u044B\u0439 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442: " + DOC[type]), card];
+}
+
+async function docView(id) {
+  const d = await get("/api/wh/v1/docs/" + encodeURIComponent(id));
+  const card = h("div", { class: "card" });
+  const info = [["\u0421\u0442\u0430\u0442\u0443\u0441", tag(d.status)], ["\u0414\u0430\u0442\u0430", dt(d.doc_date)], d.warehouse_from && ["\u041E\u0442\u043A\u0443\u0434\u0430", d.warehouse_from], d.warehouse_to && ["\u041A\u0443\u0434\u0430", d.warehouse_to],
+    d.partner && ["\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A", d.partner], d.reason && ["\u041F\u0440\u0438\u0447\u0438\u043D\u0430", d.reason], d.order_ref && ["\u041D\u0430\u043A\u043B\u0430\u0434\u043D\u0430\u044F", d.order_ref], d.external_id && ["\u0427\u0435\u043A", d.source + " \xB7 " + d.external_id],
+    d.created_by && ["\u0421\u043E\u0437\u0434\u0430\u043B", d.created_by], ME.can_see_cost && d.total != null && ["\u0421\u0443\u043C\u043C\u0430", money(d.total)]].filter(Boolean);
+  card.append(h("div", { class: "tw" }, h("table", {}, info.map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))))));
+  const receiving = d.type === "transfer" && d.status === "posted" && !d.received && can("cashier");
+  const recvInputs = [];
+  const lines = h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), h("th", { class: "n" }, "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E"), receiving ? h("th", { class: "n" }, "\u041F\u0440\u0438\u043D\u044F\u0442\u043E") : null,
+      ME.can_see_cost ? h("th", { class: "n" }, "\u0426\u0435\u043D\u0430") : null, ME.can_see_cost ? h("th", { class: "n" }, "\u0421\u0443\u043C\u043C\u0430") : null, ME.can_see_cost && d.status === "posted" ? h("th", { class: "n" }, "\u0421\u0435\u0431\u0435\u0441\u0442\u043E\u0438\u043C\u043E\u0441\u0442\u044C") : null),
+    d.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, [l.code, l.lot_no && "\u043F\u0430\u0440\u0442\u0438\u044F " + l.lot_no, l.expires_at && "\u0434\u043E " + date(l.expires_at)].filter(Boolean).join(" \xB7 "))),
+      h("td", { class: "n" }, qty(l.qty) + " " + (l.pack || l.base_uom), l.pack ? h("div", { class: "muted small" }, qty(l.qty_base) + " " + l.base_uom) : null),
+      receiving ? h("td", { class: "n" }, (recvInputs[recvInputs.length] = { code: l.code, inp: h("input", { inputmode: "decimal", value: l.qty_base, style: "max-width:110px;text-align:right" }) }).inp) : null,
+      ME.can_see_cost ? h("td", { class: "n" }, l.price != null ? money(l.price) : l.amount != null ? money(l.amount) : "") : null,
+      ME.can_see_cost ? h("td", { class: "n" }, l.sum != null ? money(l.sum) : "") : null,
+      ME.can_see_cost && d.status === "posted" ? h("td", { class: "n" }, money(Math.abs(l.cost))) : null))));
+  const acts = h("div", { class: "actions" });
+  if (d.status === "draft" && ["receipt", "write_off", "transfer", "return_to_supplier", "surplus", "opening"].includes(d.type) && can(d.type === "write_off" ? "manager" : "storekeeper"))
+    acts.append(h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { await post("/api/wh/v1/docs/" + d.id + "/post"); toast("\u041F\u0440\u043E\u0432\u0435\u0434\u0451\u043D"); route(); }) }, "\u041F\u0440\u043E\u0432\u0435\u0441\u0442\u0438"));
+  if (receiving) acts.append(h("button", { class: "b p", onclick: (e) => guard(e.target, async () => {
+    const r = await post("/api/wh/v1/transfers/" + d.id + "/receive", { lines: recvInputs.map(({ code, inp }) => ({ item: code, qty: normQty(inp.value) || "0" })) });
+    toast(r.shortage_cost ? "\u041F\u0440\u0438\u043D\u044F\u0442\u043E, \u043D\u0435\u0434\u043E\u0441\u0442\u0430\u0447\u0430 " + money(r.shortage_cost) : "\u041F\u0440\u0438\u043D\u044F\u0442\u043E \u043F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E"); route(); }) }, "\u041F\u0440\u0438\u043D\u044F\u0442\u044C \u043D\u0430 \u0441\u043A\u043B\u0430\u0434"));
+  if (d.status !== "cancelled" && can("manager") && !["count_adjust", "transfer_receive", "sale", "sale_return"].includes(d.type))
+    acts.append(h("button", { class: "b d", onclick: (e) => { if (confirm("\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u2116" + d.number + "? \u041E\u0441\u0442\u0430\u0442\u043A\u0438 \u0432\u0435\u0440\u043D\u0443\u0442\u0441\u044F \u043A\u0430\u043A \u0431\u044B\u043B\u0438 \u0434\u043E \u043D\u0435\u0433\u043E.")) guard(e.target, async () => { await post("/api/wh/v1/docs/" + d.id + "/cancel"); toast("\u0414\u043E\u043A\u0443\u043C\u0435\u043D\u0442 \u043E\u0442\u043C\u0435\u043D\u0451\u043D"); route(); }); } }, "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442"));
+  acts.append(h("button", { class: "b", onclick: () => go("#docs") }, "\u041A \u0441\u043F\u0438\u0441\u043A\u0443"));
+  card.append(h("h2", {}, "\u0421\u0442\u0440\u043E\u043A\u0438"), lines, receiving ? h("p", { class: "muted small" }, "\u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435, \u0441\u043A\u043E\u043B\u044C\u043A\u043E \u043F\u0440\u0438\u0448\u043B\u043E \u043D\u0430 \u0441\u0430\u043C\u043E\u043C \u0434\u0435\u043B\u0435, \u0432 \u0431\u0430\u0437\u043E\u0432\u044B\u0445 \u0435\u0434\u0438\u043D\u0438\u0446\u0430\u0445. \u0420\u0430\u0437\u043D\u0438\u0446\u0430 \u0443\u0439\u0434\u0451\u0442 \u0432 \u043D\u0435\u0434\u043E\u0441\u0442\u0430\u0447\u0443.") : null, acts);
+  return [h("h1", {}, DOC[d.type] + " \u2116" + d.number), card];
+}
+
+// ---------- \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F ----------
+async function countsView() {
+  const whs = await warehouses();
+  const list = await get("/api/wh/v1/counts?limit=50");
+  const sel = whSelect(whs, sessionStorage.getItem("wh") || "", { required: true });
+  const blind = h("input", { type: "checkbox" });
+  return [h("h1", {}, "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F"),
+    can("storekeeper") ? h("div", { class: "card" }, h("h2", { style: "margin-top:0" }, "\u041D\u0430\u0447\u0430\u0442\u044C \u043D\u043E\u0432\u0443\u044E"), h("div", { class: "row" }, field("\u0421\u043A\u043B\u0430\u0434", sel), h("label", { class: "check" }, blind, "\u0421\u043B\u0435\u043F\u0430\u044F: \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438 \u043D\u0435 \u0432\u0438\u0434\u044F\u0442 \u0443\u0447\u0451\u0442\u043D\u044B\u0439 \u043E\u0441\u0442\u0430\u0442\u043E\u043A")),
+      h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => guard(e.target, async () => { if (!sel.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434"); const c = await post("/api/wh/v1/counts", { warehouse_id: sel.value, blind: blind.checked }); go("#count/" + c.id); }) }, "\u041D\u0430\u0447\u0430\u0442\u044C"))) : null,
+    h("div", { class: "card" }, list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", {}, "\u041D\u0430\u0447\u0430\u0442\u0430"), h("th", {}, "\u0421\u0442\u0430\u0442\u0443\u0441"), h("th", { class: "n" }, "\u041F\u043E\u0437\u0438\u0446\u0438\u0439")),
+      list.map((c) => h("tr", { class: "click", onclick: () => go("#count/" + c.id) }, h("td", {}, c.warehouse, c.blind ? h("div", { class: "muted small" }, "\u0441\u043B\u0435\u043F\u0430\u044F") : null), h("td", {}, dt(c.started_at)), h("td", {}, tag(c.status)), h("td", { class: "n" }, c.counted_items))))) : h("div", { class: "empty" }, "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0439 \u0435\u0449\u0451 \u043D\u0435 \u0431\u044B\u043B\u043E"))];
+}
+async function countView(id) {
+  const [c, its] = await Promise.all([get("/api/wh/v1/counts/" + encodeURIComponent(id)), load("items", "/api/core/v1/items?limit=1000", true)]);
+  const items = Object.fromEntries(its.map((i) => [i.id, i]));
+  const open = c.status === "open";
+  const pending = new Map();
+  const box = h("div", {});
+  const showBook = c.lines.some((l) => l.book_qty !== undefined);
+  function draw() {
+    const rows = c.lines.map((l) => ({ ...l, counted_qty: pending.has(l.item_id) ? pending.get(l.item_id).qty : l.counted_qty }));
+    for (const [itemId, p] of pending) if (!rows.some((r) => r.item_id === itemId)) rows.unshift({ item_id: itemId, code: p.item.code, counted_qty: p.qty });
+    box.replaceChildren(rows.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), h("th", { class: "n" }, "\u041F\u043E\u0441\u0447\u0438\u0442\u0430\u043D\u043E"), showBook ? h("th", { class: "n" }, "\u041F\u043E \u0443\u0447\u0451\u0442\u0443") : null, showBook ? h("th", { class: "n" }, "\u0420\u0430\u0437\u043D\u0438\u0446\u0430") : null),
+      rows.map((r) => { const it = items[r.item_id] || {}; const diff = r.book_qty !== undefined ? Number(r.counted_qty) - Number(r.book_qty) : null;
+        return h("tr", {}, h("td", {}, it.name || r.code, h("div", { class: "muted small" }, r.code), pending.has(r.item_id) ? h("span", { class: "tag warn" }, "\u043D\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E") : null),
+          h("td", { class: "n" }, open ? h("input", { inputmode: "decimal", value: r.counted_qty, style: "max-width:110px;text-align:right", oninput: (e) => { pending.set(r.item_id, { item: it.id ? it : { id: r.item_id, code: r.code }, qty: normQty(e.target.value) }); } }) : qty(r.counted_qty) + " " + (it.base_uom || "")),
+          showBook ? h("td", { class: "n" }, r.book_qty !== undefined ? qty(r.book_qty) : "\u2014") : null,
+          showBook ? h("td", { class: "n" }, diff == null || pending.has(r.item_id) ? "" : h("span", { class: diff < 0 ? "tag bad" : diff > 0 ? "tag ok" : "" }, (diff > 0 ? "+" : "") + qty(diff))) : null); }))) : h("div", { class: "empty" }, "\u041F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u043F\u043E\u0441\u0447\u0438\u0442\u0430\u043D\u043E"));
+  }
+  async function saveLines(btn) {
+    await guard(btn, async () => {
+      if (!pending.size) return toast("\u041D\u0435\u0442 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0439");
+      const lines = [...pending.values()].map((p) => { if (p.qty === "" || !(Number(p.qty) >= 0)) throw new Error("\u041F\u043E\u0441\u0447\u0438\u0442\u0430\u043D\u043D\u043E\u0435 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u2014 \u0447\u0438\u0441\u043B\u043E \u043D\u0435 \u043C\u0435\u043D\u044C\u0448\u0435 \u043D\u0443\u043B\u044F"); return { item: p.item.id, counted_qty: p.qty }; });
+      await put("/api/wh/v1/counts/" + c.id + "/lines", { lines }); pending.clear(); toast("\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E"); route();
+    });
+  }
+  draw();
+  const acts = h("div", { class: "actions" });
+  if (open) {
+    acts.append(h("button", { class: "b p", onclick: (e) => saveLines(e.target) }, "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u043F\u043E\u0434\u0441\u0447\u0451\u0442"));
+    if (can("manager")) acts.append(h("button", { class: "b", onclick: (e) => { if (pending.size) return toast("\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0435 \u043F\u043E\u0434\u0441\u0447\u0451\u0442"); if (confirm("\u0417\u0430\u0432\u0435\u0440\u0448\u0438\u0442\u044C \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044E? \u041E\u0441\u0442\u0430\u0442\u043A\u0438 \u043F\u043E \u043F\u043E\u0441\u0447\u0438\u0442\u0430\u043D\u043D\u044B\u043C \u0442\u043E\u0432\u0430\u0440\u0430\u043C \u0441\u0442\u0430\u043D\u0443\u0442 \u0440\u0430\u0432\u043D\u044B \u043F\u043E\u0434\u0441\u0447\u0451\u0442\u0443.")) guard(e.target, async () => {
+      const r = await post("/api/wh/v1/counts/" + c.id + "/complete"); toast("\u0417\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u043E: \u043D\u0435\u0434\u043E\u0441\u0442\u0430\u0447\u0430 " + money(r.shortage_cost) + ", \u0438\u0437\u043B\u0438\u0448\u0435\u043A " + money(r.surplus_cost)); route(); }); } }, "\u0417\u0430\u0432\u0435\u0440\u0448\u0438\u0442\u044C \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044E"));
+  }
+  acts.append(h("button", { class: "b", onclick: () => go("#counts") }, "\u041A \u0441\u043F\u0438\u0441\u043A\u0443"));
+  return [h("h1", {}, "\u0418\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u044F"), h("div", { class: "card" }, h("div", { class: "row" }, h("div", {}, tag(c.status), c.blind ? h("span", { class: "tag", style: "margin-left:6px" }, "\u0441\u043B\u0435\u043F\u0430\u044F") : null)),
+    open ? [h("h2", {}, "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0442\u043E\u0432\u0430\u0440"), itemPicker((it, pack, q) => { const cur = pending.get(it.id)?.qty ?? c.lines.find((l) => l.item_id === it.id)?.counted_qty; pending.set(it.id, { item: it, qty: q ?? cur ?? "" }); draw(); setTimeout(() => box.querySelector("input")?.focus(), 0); })] : null,
+    h("h2", {}, "\u041F\u043E\u0434\u0441\u0447\u0451\u0442"), box, open ? h("p", { class: "muted small" }, "\u041C\u043E\u0436\u043D\u043E \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0442\u044C \u043F\u043E \u0447\u0430\u0441\u0442\u044F\u043C. \u0423\u0447\u0451\u0442\u043D\u044B\u0439 \u043E\u0441\u0442\u0430\u0442\u043E\u043A \u0431\u0435\u0440\u0451\u0442\u0441\u044F \u043D\u0430 \u043C\u043E\u043C\u0435\u043D\u0442 \u043F\u043E\u0434\u0441\u0447\u0451\u0442\u0430 \u043A\u0430\u0436\u0434\u043E\u0439 \u043F\u043E\u0437\u0438\u0446\u0438\u0438.") : null, acts)];
+}
+
+// ---------- \u043E\u0442\u0447\u0451\u0442\u044B ----------
+const REPORTS = [
+  ["turnover", "\u041E\u0431\u043E\u0440\u043E\u0442\u043D\u0430\u044F \u0432\u0435\u0434\u043E\u043C\u043E\u0441\u0442\u044C", "storekeeper", ["warehouse!", "period"]],
+  ["plan-fact", "\u041F\u043B\u0430\u043D-\u0444\u0430\u043A\u0442 \u0440\u0430\u0441\u0445\u043E\u0434\u0430", "storekeeper", ["warehouse!", "period"]],
+  ["margin", "\u041C\u0430\u0440\u0436\u0430", "manager", ["period", "group"]],
+  ["write-offs", "\u0421\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u043F\u043E \u043F\u0440\u0438\u0447\u0438\u043D\u0430\u043C", "storekeeper", ["warehouse", "period"]],
+  ["count-results", "\u0418\u0442\u043E\u0433\u0438 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0439", "storekeeper", ["warehouse", "period"]],
+  ["below-min", "\u041D\u0438\u0436\u0435 \u043C\u0438\u043D\u0438\u043C\u0443\u043C\u0430", "cashier", ["warehouse"]],
+  ["expiring", "\u0418\u0441\u0442\u0435\u043A\u0430\u044E\u0449\u0438\u0435 \u0441\u0440\u043E\u043A\u0438", "cashier", ["warehouse", "days"]],
+  ["item-card", "\u041A\u0430\u0440\u0442\u043E\u0447\u043A\u0430 \u0442\u043E\u0432\u0430\u0440\u0430", "storekeeper", ["item!", "warehouse", "period?"]],
+];
+async function reportsView(arg) {
+  const [name0, qs] = (arg || "").split("?");
+  const avail = REPORTS.filter((r) => can(r[2]));
+  const name = avail.some((r) => r[0] === name0) ? name0 : avail[0]?.[0];
+  const preset = new URLSearchParams(qs || "");
+  const whs = await warehouses();
+  const rep = REPORTS.find((r) => r[0] === name);
+  if (!rep) return [h("h1", {}, "\u041E\u0442\u0447\u0451\u0442\u044B"), h("div", { class: "empty" }, "\u0414\u043B\u044F \u0432\u0430\u0448\u0435\u0439 \u0440\u043E\u043B\u0438 \u043E\u0442\u0447\u0451\u0442\u043E\u0432 \u043D\u0435\u0442")];
+  const pick = h("select", { onchange: (e) => go("#reports/" + e.target.value) }, avail.map((r) => h("option", { value: r[0], selected: r[0] === name }, r[1])));
+  const f = {}; const fields = [];
+  const monthAgo = (() => { const d = new Date(); d.setDate(d.getDate() - 30); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); })();
+  for (const p of rep[3]) {
+    const key = p.replace(/[!?]/, "");
+    if (key === "warehouse") fields.push(field("\u0421\u043A\u043B\u0430\u0434", f.warehouse_id = whSelect(whs, preset.get("warehouse_id") || sessionStorage.getItem("wh") || "", p.endsWith("!") ? { required: true } : { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" })));
+    if (key === "period") { fields.push(field("\u0421", f.from = h("input", { type: "date", value: p.endsWith("?") ? "" : monthAgo }))); fields.push(field("\u041F\u043E", f.to = h("input", { type: "date", value: p.endsWith("?") ? "" : today() }))); }
+    if (key === "group") fields.push(field("\u0413\u0440\u0443\u043F\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C", f.group = h("select", {}, [["item", "\u041F\u043E \u0442\u043E\u0432\u0430\u0440\u0430\u043C"], ["location", "\u041F\u043E \u0442\u043E\u0447\u043A\u0430\u043C"], ["channel", "\u041F\u043E \u043A\u0430\u043D\u0430\u043B\u0430\u043C \u043F\u0440\u043E\u0434\u0430\u0436"]].map(([v, t]) => h("option", { value: v }, t)))));
+    if (key === "days") fields.push(field("\u0421\u0440\u043E\u043A \u0438\u0441\u0442\u0435\u043A\u0430\u0435\u0442 \u0432 \u0442\u0435\u0447\u0435\u043D\u0438\u0435, \u0434\u043D\u0435\u0439", f.days = h("input", { type: "number", min: 0, max: 365, value: 3 })));
+    if (key === "item") { f.item = h("input", { value: preset.get("item") || "", placeholder: "\u041A\u043E\u0434 \u0442\u043E\u0432\u0430\u0440\u0430" }); fields.push(h("div", { style: "flex:1 1 260px" }, field("\u0422\u043E\u0432\u0430\u0440", f.item), itemPicker((it) => { f.item.value = it.code; }, "\u041D\u0430\u0439\u0442\u0438 \u0442\u043E\u0432\u0430\u0440"))); }
+  }
+  function params() {
+    const q = new URLSearchParams();
+    if (f.warehouse_id?.value) q.set("warehouse_id", f.warehouse_id.value);
+    if (f.from?.value) q.set("from", dayStart(f.from.value)); if (f.to?.value) q.set("to", dayEnd(f.to.value));
+    if (f.group) q.set("group", f.group.value); if (f.days) q.set("days", f.days.value); if (f.item?.value) q.set("item", f.item.value.trim());
+    return q;
+  }
+  const out = h("div", {});
+  async function run(btn) {
+    await guard(btn, async () => {
+      const rows = await get("/api/wh/v1/reports/" + name + "?" + params());
+      if (!rows.length) return out.replaceChildren(h("div", { class: "empty" }, "\u0417\u0430 \u0432\u044B\u0431\u0440\u0430\u043D\u043D\u044B\u0439 \u043F\u0435\u0440\u0438\u043E\u0434 \u0434\u0430\u043D\u043D\u044B\u0445 \u043D\u0435\u0442"));
+      const keys = Object.keys(rows[0]).filter((k) => !k.endsWith("_id") || k === "count_id").filter((k) => k !== "count_id");
+      const money_ = new Set(META.money), num = (v) => typeof v === "number" || (typeof v === "string" && /^-?\\d+(\\.\\d+)?$/.test(v));
+      out.replaceChildren(h("div", { class: "muted small" }, "\u0421\u0442\u0440\u043E\u043A: " + rows.length), h("div", { class: "tw" }, h("table", {}, h("tr", {}, keys.map((k) => h("th", { class: num(rows[0][k]) ? "n" : "" }, META.titles[k] || k))),
+        rows.map((r) => h("tr", {}, keys.map((k) => { const v = r[k];
+          const txt = v == null ? "" : money_.has(k) ? money(v) : typeof v === "boolean" ? (v ? "\u0434\u0430" : "\u043D\u0435\u0442") : (/_at$|moved_at|expires_at/.test(k) ? (k === "expires_at" ? date(v) : dt(v)) : k === "doc_type" ? (DOC[v] || v) : num(v) && !/code|number|key|lot/.test(k) ? qty(v) : String(v));
+          return h("td", { class: num(v) ? "n" : "" }, txt); }))))));
+    });
+  }
+  const card = h("div", { class: "card" }, h("div", { class: "row" }, field("\u041E\u0442\u0447\u0451\u0442", pick)), h("div", { class: "row", style: "margin-top:10px" }, fields),
+    h("div", { class: "actions" }, h("button", { class: "b p", onclick: (e) => run(e.target) }, "\u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C"),
+      h("button", { class: "b", onclick: (e) => guard(e.target, () => download("/api/wh/v1/reports/" + name + "?format=xlsx&" + params())) }, "\u0421\u043A\u0430\u0447\u0430\u0442\u044C Excel"),
+      h("button", { class: "b", onclick: (e) => guard(e.target, () => download("/api/wh/v1/reports/" + name + "?format=csv&" + params())) }, "CSV")));
+  if (!rep[3].some((p) => p.endsWith("!")) || preset.get("item")) setTimeout(() => run(null), 0);
+  return [h("h1", {}, "\u041E\u0442\u0447\u0451\u0442\u044B"), card, h("div", { class: "card" }, out)];
+}
+
+// ---------- \u0441\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438 ----------
+async function catalogView(tab) {
+  const tabs = [["items", "\u0422\u043E\u0432\u0430\u0440\u044B"], ["warehouses", "\u0421\u043A\u043B\u0430\u0434\u044B"], ["partners", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u0438"], ["reasons", "\u041F\u0440\u0438\u0447\u0438\u043D\u044B \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F"], ["minmax", "\u041C\u0438\u043D\u0438\u043C\u0443\u043C\u044B"], ["locations", "\u0422\u043E\u0447\u043A\u0438 \u0438 \u044E\u0440\u043B\u0438\u0446\u0430"]];
+  tab = tabs.some((t) => t[0] === tab) ? tab : "items";
+  const bar = h("div", { class: "actions", style: "margin:0 0 12px" }, tabs.map(([k, t]) => h("button", { class: "b s" + (k === tab ? " p" : ""), onclick: () => go("#catalog/" + k) }, t)));
+  const body = await ({ items: catItems, warehouses: catWarehouses, partners: catPartners, reasons: catReasons, minmax: catMinMax, locations: catLocations })[tab]();
+  return [h("h1", {}, "\u0421\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A\u0438"), bar, body].flat();
+}
+function form(fields, submitText, onSubmit) {
+  const card = h("div", { class: "card" });
+  const btn = h("button", { class: "b p", type: "submit" }, submitText);
+  card.append(h("form", { onsubmit: (e) => { e.preventDefault(); guard(btn, () => onSubmit(card)); } }, h("div", { class: "row" }, fields), h("div", { class: "actions" }, btn)));
+  return card;
+}
+async function catItems() {
+  const list = await load("items", "/api/core/v1/items?limit=1000", true);
+  const filter = h("input", { type: "search", placeholder: "\u0424\u0438\u043B\u044C\u0442\u0440" });
+  const tbl = h("div", { class: "tw" });
+  const recipeBox = h("div", {});
+  async function showRecipe(it) {
+    const r = await get("/api/core/v1/items/" + it.id + "/recipe");
+    recipeBox.replaceChildren(h("div", { class: "card" }, h("h2", { style: "margin-top:0" }, "\u0422\u0435\u0445. \u043A\u0430\u0440\u0442\u0430: " + it.name),
+      r ? [h("p", { class: "muted small" }, "\u0414\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0441 " + date(r.valid_from) + ", \u0432\u044B\u0445\u043E\u0434 " + qty(r.yield_qty) + " " + it.base_uom),
+        h("table", {}, h("tr", {}, h("th", {}, "\u041A\u043E\u043C\u043F\u043E\u043D\u0435\u043D\u0442"), h("th", { class: "n" }, "\u041D\u0435\u0442\u0442\u043E"), h("th", { class: "n" }, "\u0411\u0440\u0443\u0442\u0442\u043E")),
+          r.lines.map((l) => h("tr", {}, h("td", {}, l.name, h("div", { class: "muted small" }, l.code)), h("td", { class: "n" }, qty(l.qty_net) + " " + l.base_uom), h("td", { class: "n" }, qty(l.qty_gross) + " " + l.base_uom))))]
+        : h("p", { class: "muted" }, "\u0422\u0435\u0445. \u043A\u0430\u0440\u0442\u044B \u043D\u0435\u0442. \u0415\u0451 \u043C\u043E\u0436\u043D\u043E \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0438\u0437 Excel."))); recipeBox.scrollIntoView({ behavior: "smooth" });
+  }
+  function draw() {
+    const q = filter.value.trim().toLowerCase();
+    const rows = list.filter((i) => !q || i.name.toLowerCase().includes(q) || i.code.toLowerCase().includes(q) || i.barcodes.includes(q));
+    tbl.replaceChildren(rows.length ? h("table", {}, h("tr", {}, h("th", {}, "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435"), h("th", {}, "\u0412\u0438\u0434"), h("th", {}, "\u0415\u0434."), h("th", {}, "\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0438"), h("th", {}, "\u0428\u0442\u0440\u0438\u0445\u043A\u043E\u0434\u044B")),
+      rows.map((i) => h("tr", { class: i.has_recipe ? "click" : "", onclick: i.has_recipe ? () => guard(null, () => showRecipe(i)) : null },
+        h("td", {}, i.name, h("div", { class: "muted small" }, i.code, i.has_recipe ? " \xB7 \u0435\u0441\u0442\u044C \u0442\u0435\u0445. \u043A\u0430\u0440\u0442\u0430" : "", i.is_alcohol ? " \xB7 \u0430\u043B\u043A\u043E\u0433\u043E\u043B\u044C" : "")),
+        h("td", {}, KIND[i.kind] || i.kind), h("td", {}, i.base_uom), h("td", { class: "small" }, i.packs.map((p) => p.name + " = " + qty(p.factor)).join(", ")), h("td", { class: "small" }, i.barcodes.join(", "))))) : h("div", { class: "empty" }, list.length ? "\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E" : "\u0422\u043E\u0432\u0430\u0440\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0438\u043B\u0438 \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u0435 \u0438\u0437 Excel."));
+  }
+  filter.addEventListener("input", draw); draw();
+  const inp = { code: h("input", { required: true }), name: h("input", { required: true }), kind: h("select", {}, Object.entries(KIND).map(([k, v]) => h("option", { value: k }, v))),
+    unit: h("select", {}, [["pcs", "\u0448\u0442"], ["kg", "\u043A\u0433"], ["l", "\u043B"], ["g", "\u0433"], ["ml", "\u043C\u043B"], ["pack", "\u0443\u043F\u0430\u043A"]].map(([v, t]) => h("option", { value: v }, t))),
+    packName: h("input", { placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u041A\u0435\u0433 30 \u043B" }), packFactor: h("input", { inputmode: "decimal", placeholder: "30" }), barcode: h("input", { inputmode: "numeric" }),
+    alcohol: h("input", { type: "checkbox" }), expiry: h("input", { type: "checkbox" }) };
+  const create = can("manager") ? form([field("\u041A\u043E\u0434", inp.code), field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", inp.name), field("\u0412\u0438\u0434", inp.kind), field("\u0411\u0430\u0437\u043E\u0432\u0430\u044F \u0435\u0434\u0438\u043D\u0438\u0446\u0430", inp.unit), field("\u0428\u0442\u0440\u0438\u0445\u043A\u043E\u0434", inp.barcode),
+      field("\u0423\u043F\u0430\u043A\u043E\u0432\u043A\u0430", inp.packName), field("\u0421\u043A\u043E\u043B\u044C\u043A\u043E \u0432 \u0443\u043F\u0430\u043A\u043E\u0432\u043A\u0435", inp.packFactor), h("label", { class: "check" }, inp.alcohol, "\u0410\u043B\u043A\u043E\u0433\u043E\u043B\u044C"), h("label", { class: "check" }, inp.expiry, "\u0423\u0447\u0438\u0442\u044B\u0432\u0430\u0442\u044C \u0441\u0440\u043E\u043A\u0438 \u0433\u043E\u0434\u043D\u043E\u0441\u0442\u0438")],
+    "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0442\u043E\u0432\u0430\u0440", async () => {
+      const b = { code: inp.code.value.trim(), name: inp.name.value.trim(), kind: inp.kind.value, base_uom: inp.unit.value, is_alcohol: inp.alcohol.checked, track_batches: inp.expiry.checked, track_expiry: inp.expiry.checked };
+      if (inp.barcode.value.trim()) b.barcodes = [inp.barcode.value.trim()];
+      if (inp.packName.value.trim() || inp.packFactor.value.trim()) { if (!inp.packName.value.trim() || !normQty(inp.packFactor.value)) throw new Error("\u0414\u043B\u044F \u0443\u043F\u0430\u043A\u043E\u0432\u043A\u0438 \u043D\u0443\u0436\u043D\u044B \u043D\u0430\u0437\u0432\u0430\u043D\u0438\u0435 \u0438 \u043A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E"); b.packs = [{ name: inp.packName.value.trim(), factor: normQty(inp.packFactor.value) }]; }
+      await post("/api/core/v1/items", b); toast("\u0422\u043E\u0432\u0430\u0440 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D"); route(); }) : null;
+  return [create ? [h("h2", {}, "\u041D\u043E\u0432\u044B\u0439 \u0442\u043E\u0432\u0430\u0440"), create] : null, h("div", { class: "card" }, field("\u041F\u043E\u0438\u0441\u043A", filter), h("div", { style: "margin-top:10px" }, tbl)), recipeBox];
+}
+async function catWarehouses() {
+  const [list, comps, locs] = await Promise.all([warehouses(true), load("companies", "/api/core/v1/companies", true), load("locations", "/api/core/v1/locations", true)]);
+  const inp = { name: h("input", { required: true }), kind: h("select", {}, Object.entries(WH_KIND).filter(([k]) => k !== "transit").map(([k, v]) => h("option", { value: k }, v))),
+    company: h("select", {}, comps.map((c) => h("option", { value: c.id }, c.name))), location: h("select", {}, h("option", { value: "" }, "\u0411\u0435\u0437 \u0442\u043E\u0447\u043A\u0438"), locs.map((l) => h("option", { value: l.id }, l.name + " \xB7 " + l.company))),
+    sales: h("input", { type: "checkbox" }) };
+  const create = can("manager") ? (comps.length ? form([field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", inp.name), field("\u0412\u0438\u0434", inp.kind), field("\u042E\u0440\u043B\u0438\u0446\u043E", inp.company), field("\u0422\u043E\u0447\u043A\u0430", inp.location), h("label", { class: "check" }, inp.sales, "\u0421 \u044D\u0442\u043E\u0433\u043E \u0441\u043A\u043B\u0430\u0434\u0430 \u0441\u043F\u0438\u0441\u044B\u0432\u0430\u044E\u0442\u0441\u044F \u043F\u0440\u043E\u0434\u0430\u0436\u0438 \u043A\u0430\u0441\u0441\u044B \u0442\u043E\u0447\u043A\u0438")],
+    "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0441\u043A\u043B\u0430\u0434", async () => { await post("/api/wh/v1/warehouses", { name: inp.name.value.trim(), kind: inp.kind.value, company_id: inp.company.value, location_id: inp.location.value || undefined, sales_default: inp.sales.checked }); cache.wh = null; toast("\u0421\u043A\u043B\u0430\u0434 \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D"); route(); })
+    : h("div", { class: "msg warn" }, "\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0434\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u044E\u0440\u043B\u0438\u0446\u043E \u043D\u0430 \u0432\u043A\u043B\u0430\u0434\u043A\u0435 \xAB\u0422\u043E\u0447\u043A\u0438 \u0438 \u044E\u0440\u043B\u0438\u0446\u0430\xBB.")) : null;
+  return [create ? [h("h2", {}, "\u041D\u043E\u0432\u044B\u0439 \u0441\u043A\u043B\u0430\u0434"), create] : null, h("div", { class: "card" }, list.length ? h("div", { class: "tw" }, h("table", {}, h("tr", {}, h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", {}, "\u0412\u0438\u0434"), h("th", {}, "\u0422\u043E\u0447\u043A\u0430"), h("th", {}, "\u042E\u0440\u043B\u0438\u0446\u043E")),
+    list.map((w) => h("tr", {}, h("td", {}, w.name, w.sales_default ? h("div", { class: "muted small" }, "\u0441\u043A\u043B\u0430\u0434 \u043F\u0440\u043E\u0434\u0430\u0436") : null), h("td", {}, WH_KIND[w.kind] || w.kind), h("td", {}, w.location || "\u2014"), h("td", {}, w.company))))) : h("div", { class: "empty" }, "\u0421\u043A\u043B\u0430\u0434\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442"))];
+}
+async function catPartners() {
+  const list = await load("partners", "/api/core/v1/partners", true);
+  const inp = { name: h("input", { required: true }), voen: h("input", { inputmode: "numeric" }), kind: h("select", {}, [["supplier", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A"], ["customer", "\u041F\u043E\u043A\u0443\u043F\u0430\u0442\u0435\u043B\u044C"], ["both", "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A \u0438 \u043F\u043E\u043A\u0443\u043F\u0430\u0442\u0435\u043B\u044C"]].map(([v, t]) => h("option", { value: v }, t))) };
+  const create = can("manager") ? form([field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", inp.name), field("V\xD6EN", inp.voen), field("\u0412\u0438\u0434", inp.kind)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C", async () => { await post("/api/core/v1/partners", { name: inp.name.value.trim(), voen: inp.voen.value.trim() || undefined, kind: inp.kind.value }); toast("\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E"); route(); }) : null;
+  return [create, h("div", { class: "card" }, list.length ? h("table", {}, h("tr", {}, h("th", {}, "\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435"), h("th", {}, "V\xD6EN")), list.map((p) => h("tr", {}, h("td", {}, p.name), h("td", {}, p.voen || "")))) : h("div", { class: "empty" }, "\u041F\u043E\u0441\u0442\u0430\u0432\u0449\u0438\u043A\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442"))];
+}
+async function catReasons() {
+  const list = await load("reasons", "/api/wh/v1/reasons", true);
+  const inp = { code: h("input", { required: true, placeholder: "foam" }), name: h("input", { required: true, placeholder: "\u041F\u0435\u043D\u0430 \u043F\u0440\u0438 \u043D\u0430\u043B\u0438\u0432\u0435" }) };
+  const create = can("manager") ? form([field("\u041A\u043E\u0434", inp.code), field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", inp.name)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C", async () => { await post("/api/wh/v1/reasons", { code: inp.code.value.trim(), name: inp.name.value.trim() }); toast("\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E"); route(); }) : null;
+  return [create, h("div", { class: "card" }, list.length ? h("table", {}, h("tr", {}, h("th", {}, "\u041F\u0440\u0438\u0447\u0438\u043D\u0430"), h("th", {}, "\u041A\u043E\u0434")), list.map((r) => h("tr", {}, h("td", {}, r.name), h("td", { class: "muted" }, r.code)))) : h("div", { class: "empty" }, "\u041F\u0440\u0438\u0447\u0438\u043D \u043F\u043E\u043A\u0430 \u043D\u0435\u0442"))];
+}
+async function catMinMax() {
+  const whs = await warehouses();
+  const sel = whSelect(whs, sessionStorage.getItem("wh") || "", { all: "\u0412\u0441\u0435 \u0441\u043A\u043B\u0430\u0434\u044B" });
+  const box = h("div", {});
+  async function draw() { const rows = await get("/api/wh/v1/stock-rules" + (sel.value ? "?warehouse_id=" + sel.value : ""));
+    box.replaceChildren(rows.length ? h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0432\u0430\u0440"), h("th", {}, "\u0421\u043A\u043B\u0430\u0434"), h("th", { class: "n" }, "\u041C\u0438\u043D\u0438\u043C\u0443\u043C"), h("th", { class: "n" }, "\u041C\u0430\u043A\u0441\u0438\u043C\u0443\u043C")),
+      rows.map((r) => h("tr", {}, h("td", {}, r.name, h("div", { class: "muted small" }, r.code)), h("td", {}, r.warehouse), h("td", { class: "n" }, qty(r.min_qty)), h("td", { class: "n" }, qty(r.max_qty))))) : h("div", { class: "empty" }, "\u041C\u0438\u043D\u0438\u043C\u0443\u043C\u044B \u043D\u0435 \u0437\u0430\u0434\u0430\u043D\u044B")); }
+  sel.addEventListener("change", () => guard(null, draw)); await draw();
+  let chosen = null; const label = h("div", { class: "muted small" }, "\u0422\u043E\u0432\u0430\u0440 \u043D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D");
+  const wh2 = whSelect(whs, sessionStorage.getItem("wh") || "", { required: true }); const min = h("input", { inputmode: "decimal" }), max = h("input", { inputmode: "decimal" });
+  const create = can("manager") ? form([h("div", { style: "flex:1 1 260px" }, h("label", {}, "\u0422\u043E\u0432\u0430\u0440"), itemPicker((it) => { chosen = it; label.replaceChildren(it.name + " \xB7 " + it.code); }), label), field("\u0421\u043A\u043B\u0430\u0434", wh2), field("\u041C\u0438\u043D\u0438\u043C\u0443\u043C", min), field("\u041C\u0430\u043A\u0441\u0438\u043C\u0443\u043C", max)],
+    "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C", async () => { if (!chosen) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0442\u043E\u0432\u0430\u0440"); if (!wh2.value) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u043A\u043B\u0430\u0434");
+      await put("/api/wh/v1/stock-rules", { warehouse_id: wh2.value, item_id: chosen.id, min_qty: normQty(min.value) || null, max_qty: normQty(max.value) || null }); toast("\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E"); await draw(); }) : null;
+  return [create, h("div", { class: "card" }, field("\u0421\u043A\u043B\u0430\u0434", sel), h("div", { style: "margin-top:10px", class: "tw" }, box))];
+}
+async function catLocations() {
+  const [comps, locs] = await Promise.all([load("companies", "/api/core/v1/companies", true), load("locations", "/api/core/v1/locations", true)]);
+  const c = { name: h("input", { required: true }), voen: h("input", { inputmode: "numeric" }) };
+  const l = { code: h("input", { required: true, placeholder: "narimanov" }), name: h("input", { required: true }), company: h("select", {}, comps.map((x) => h("option", { value: x.id }, x.name))) };
+  return [
+    can("owner") ? [h("h2", {}, "\u041D\u043E\u0432\u043E\u0435 \u044E\u0440\u043B\u0438\u0446\u043E"), form([field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", c.name), field("V\xD6EN", c.voen)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u044E\u0440\u043B\u0438\u0446\u043E", async () => { await post("/api/core/v1/companies", { name: c.name.value.trim(), voen: c.voen.value.trim() || undefined }); toast("\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E"); route(); })] : null,
+    can("manager") && comps.length ? [h("h2", {}, "\u041D\u043E\u0432\u0430\u044F \u0442\u043E\u0447\u043A\u0430"), form([field("\u041A\u043E\u0434 (\u0435\u0433\u043E \u043F\u0435\u0440\u0435\u0434\u0430\u0451\u0442 \u043A\u0430\u0441\u0441\u0430)", l.code), field("\u041D\u0430\u0437\u0432\u0430\u043D\u0438\u0435", l.name), field("\u042E\u0440\u043B\u0438\u0446\u043E", l.company)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0442\u043E\u0447\u043A\u0443", async () => { await post("/api/core/v1/locations", { code: l.code.value.trim(), name: l.name.value.trim(), company_id: l.company.value }); toast("\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E"); route(); })] : null,
+    h("div", { class: "card" }, h("h2", { style: "margin-top:0" }, "\u042E\u0440\u043B\u0438\u0446\u0430"), comps.length ? h("table", {}, comps.map((x) => h("tr", {}, h("td", {}, x.name), h("td", { class: "muted" }, x.voen || ""), h("td", { class: "small muted" }, x.closed_until ? "\u043F\u0435\u0440\u0438\u043E\u0434 \u0437\u0430\u043A\u0440\u044B\u0442 \u043F\u043E " + date(x.closed_until) : "")))) : h("div", { class: "empty" }, "\u042E\u0440\u043B\u0438\u0446 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442"),
+      h("h2", {}, "\u0422\u043E\u0447\u043A\u0438"), locs.length ? h("table", {}, h("tr", {}, h("th", {}, "\u0422\u043E\u0447\u043A\u0430"), h("th", {}, "\u041A\u043E\u0434"), h("th", {}, "\u042E\u0440\u043B\u0438\u0446\u043E")), locs.map((x) => h("tr", {}, h("td", {}, x.name), h("td", { class: "muted" }, x.code), h("td", {}, x.company)))) : h("div", { class: "empty" }, "\u0422\u043E\u0447\u0435\u043A \u043F\u043E\u043A\u0430 \u043D\u0435\u0442")),
+  ];
+}
+
+// ---------- \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel ----------
+async function importView() {
+  const whs = await warehouses();
+  const fileIn = h("input", { type: "file", accept: ".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" });
+  const sheet = h("select", {}, h("option", { value: "items" }, "\u0422\u043E\u0432\u0430\u0440\u044B"), h("option", { value: "recipes" }, "\u0422\u0435\u0445. \u043A\u0430\u0440\u0442\u044B"), h("option", { value: "stock" }, "\u041E\u0441\u0442\u0430\u0442\u043A\u0438"));
+  const wh = whSelect(whs, sessionStorage.getItem("wh") || "", { all: "\u041D\u0435 \u043D\u0443\u0436\u0435\u043D (\u0431\u0435\u0437 \u043E\u0441\u0442\u0430\u0442\u043A\u043E\u0432)" });
+  const date_ = h("input", { type: "date", value: today() });
+  const again = h("input", { type: "checkbox" });
+  const out = h("div", {});
+  let checked = null;
+  async function body() {
+    const f = fileIn.files[0]; if (!f) throw new Error("\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0444\u0430\u0439\u043B");
+    if (f.size > 700_000) throw new Error("\u0424\u0430\u0439\u043B \u0431\u043E\u043B\u044C\u0448\u0435 700 \u041A\u0411. \u0420\u0430\u0437\u0431\u0435\u0439\u0442\u0435 \u0435\u0433\u043E \u043D\u0430 \u0447\u0430\u0441\u0442\u0438.");
+    const buf = new Uint8Array(await f.arrayBuffer()); let bin = ""; for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    const b = { file: btoa(bin), file_name: f.name, add_to_existing: again.checked, doc_date: date_.value === today() ? undefined : date_.value };
+    if (wh.value) b.warehouse_id = wh.value; if (/\\.csv$/i.test(f.name)) b.sheet = sheet.value;
+    return b;
+  }
+  const summary = (s) => h("div", { class: "kpi" }, [["\u041D\u043E\u0432\u044B\u0445 \u0442\u043E\u0432\u0430\u0440\u043E\u0432", s.items_created], ["\u0423\u0436\u0435 \u0431\u044B\u043B\u0438", s.items_skipped], ["\u0422\u0435\u0445. \u043A\u0430\u0440\u0442", s.recipes], ["\u0421\u0442\u0440\u043E\u043A \u043E\u0441\u0442\u0430\u0442\u043A\u043E\u0432", s.stock_lines]].map(([t, v]) => h("div", {}, h("span", { class: "muted small" }, t), h("b", {}, v))));
+  const doBtn = h("button", { class: "b p", disabled: true, onclick: (e) => guard(e.target, async () => {
+    const r = await post("/api/core/v1/import", checked); out.replaceChildren(h("div", { class: "msg ok" }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u043E."), summary(r.summary)); doBtn.disabled = true; for (const k in cache) delete cache[k]; toast("\u0417\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u043E"); }) }, "\u0417\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C");
+  const checkBtn = h("button", { class: "b", onclick: (e) => guard(e.target, async () => {
+    out.replaceChildren(); doBtn.disabled = true; checked = null;
+    const b = await body(); const r = await post("/api/core/v1/import", { ...b, dry_run: true });
+    checked = b; doBtn.disabled = false; out.replaceChildren(h("div", { class: "msg ok" }, "\u041E\u0448\u0438\u0431\u043E\u043A \u043D\u0435\u0442. \u0412\u043E\u0442 \u0447\u0442\u043E \u0431\u0443\u0434\u0435\u0442 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u043E:"), summary(r.summary));
+  }) }, "\u041F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0444\u0430\u0439\u043B");
+  fileIn.addEventListener("change", () => { doBtn.disabled = true; checked = null; out.replaceChildren(); });
+  return [h("h1", {}, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0438\u0437 Excel"), h("div", { class: "card" },
+    h("p", { class: "small" }, "\u0412 \u043E\u0434\u043D\u043E\u043C \u0444\u0430\u0439\u043B\u0435 \u043C\u043E\u0433\u0443\u0442 \u0431\u044B\u0442\u044C \u043B\u0438\u0441\u0442\u044B \xAB\u0422\u043E\u0432\u0430\u0440\u044B\xBB, \xAB\u0422\u0435\u0445. \u043A\u0430\u0440\u0442\u044B\xBB \u0438 \xAB\u041E\u0441\u0442\u0430\u0442\u043A\u0438\xBB. \u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0444\u0430\u0439\u043B \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442\u0441\u044F \u0446\u0435\u043B\u0438\u043A\u043E\u043C: \u0435\u0441\u043B\u0438 \u0432 \u043A\u0430\u043A\u043E\u0439-\u0442\u043E \u0441\u0442\u0440\u043E\u043A\u0435 \u043E\u0448\u0438\u0431\u043A\u0430, \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F, \u0430 \u043F\u0440\u043E\u0433\u0440\u0430\u043C\u043C\u0430 \u043F\u043E\u043A\u0430\u0436\u0435\u0442 \u043B\u0438\u0441\u0442 \u0438 \u043D\u043E\u043C\u0435\u0440 \u0441\u0442\u0440\u043E\u043A\u0438."),
+    h("div", { class: "actions", style: "margin-top:0" }, h("button", { class: "b s", onclick: (e) => guard(e.target, () => download("/api/core/v1/import/template")) }, "\u0421\u043A\u0430\u0447\u0430\u0442\u044C \u0448\u0430\u0431\u043B\u043E\u043D \u0441 \u043F\u0440\u0438\u043C\u0435\u0440\u0430\u043C\u0438")),
+    h("div", { class: "row", style: "margin-top:12px" }, field("\u0424\u0430\u0439\u043B Excel \u0438\u043B\u0438 CSV", fileIn), field("\u041B\u0438\u0441\u0442 \u0434\u043B\u044F CSV", sheet), field("\u0421\u043A\u043B\u0430\u0434 \u0434\u043B\u044F \u043E\u0441\u0442\u0430\u0442\u043A\u043E\u0432", wh), field("\u0414\u0430\u0442\u0430 \u043E\u0441\u0442\u0430\u0442\u043A\u043E\u0432", date_)),
+    h("label", { class: "check" }, again, "\u041E\u0441\u0442\u0430\u0442\u043A\u0438 \u043D\u0430 \u044D\u0442\u043E\u0442 \u0441\u043A\u043B\u0430\u0434 \u0443\u0436\u0435 \u0432\u0432\u043E\u0434\u0438\u043B\u0438\u0441\u044C, \u0434\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0435\u0449\u0451"),
+    h("div", { class: "actions" }, checkBtn, doBtn), out)];
+}
+
+// ---------- \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438 ----------
+async function usersView() {
+  const list = await get("/api/core/v1/users");
+  const name = h("input", { required: true }), role = h("select", {}, ["cashier", "storekeeper", "manager", "device", "owner"].map((r) => h("option", { value: r }, ROLE[r])));
+  const out = h("div", {});
+  const create = form([field("\u0418\u043C\u044F", name), field("\u0420\u043E\u043B\u044C", role)], "\u0414\u043E\u0431\u0430\u0432\u0438\u0442\u044C \u0438 \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0442\u043E\u043A\u0435\u043D", async () => {
+    const r = await post("/api/core/v1/users", { name: name.value.trim(), role: role.value });
+    const tok = h("input", { value: r.token, readonly: true });
+    out.replaceChildren(h("div", { class: "msg warn" }, "\u0422\u043E\u043A\u0435\u043D \u043F\u043E\u043A\u0430\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u043E\u0434\u0438\u043D \u0440\u0430\u0437. \u041F\u0435\u0440\u0435\u0434\u0430\u0439\u0442\u0435 \u0435\u0433\u043E \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0443 \u043B\u0438\u0447\u043D\u043E, \u043E\u043D \u043D\u0443\u0436\u0435\u043D \u0434\u043B\u044F \u0432\u0445\u043E\u0434\u0430.", h("div", { class: "row", style: "margin-top:8px" }, h("div", { style: "flex:1" }, tok),
+      h("button", { class: "b s", type: "button", onclick: async () => { try { await navigator.clipboard.writeText(r.token); toast("\u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E"); } catch { tok.select(); } } }, "\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C"))));
+    name.value = ""; cache.users = null; listBox.replaceChildren(table(await get("/api/core/v1/users")));
+  });
+  const table = (rows) => h("table", {}, h("tr", {}, h("th", {}, "\u0418\u043C\u044F"), h("th", {}, "\u0420\u043E\u043B\u044C")), rows.map((u) => h("tr", {}, h("td", {}, u.name, u.id === ME.user_id ? h("span", { class: "muted small" }, " (\u0432\u044B)") : null), h("td", {}, ROLE[u.role] || u.role))));
+  const listBox = h("div", {}, table(list));
+  return [h("h1", {}, "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0438"), h("p", { class: "muted small" }, "\u041A\u0430\u0441\u0441\u0438\u0440 \u0432\u0438\u0434\u0438\u0442 \u043E\u0441\u0442\u0430\u0442\u043A\u0438 \u0438 \u043F\u0440\u0438\u043D\u0438\u043C\u0430\u0435\u0442 \u043F\u0435\u0440\u0435\u043C\u0435\u0449\u0435\u043D\u0438\u044F, \u043A\u043B\u0430\u0434\u043E\u0432\u0449\u0438\u043A \u0432\u0435\u0434\u0451\u0442 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B \u0438 \u0438\u043D\u0432\u0435\u043D\u0442\u0430\u0440\u0438\u0437\u0430\u0446\u0438\u0438, \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0449\u0438\u0439 \u043F\u0440\u043E\u0432\u043E\u0434\u0438\u0442 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u044F \u0438 \u0432\u0438\u0434\u0438\u0442 \u043C\u0430\u0440\u0436\u0443. \u041F\u0440\u0430\u0432\u0430 \u043F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u0442 \u0441\u0435\u0440\u0432\u0435\u0440."),
+    create, out, h("div", { class: "card" }, listBox)];
+}
+
+render();
+</script>
+</body>
+</html>
+`;
+
 // src/http.ts
+var appHtml = app_default;
 var routes = [];
 var r = (m, path, h, status) => routes.push([m, new RegExp("^" + path.replace(/:[a-z_]+/g, "([^/]+)") + "$"), h, status]);
 r("POST", "/api/core/v1/users", ({ sql, ctx, body }) => createUser(sql, ctx, body), 201);
@@ -2529,6 +3388,20 @@ r("GET", `${W}/reports/:name`, async ({ sql, ctx, p, q }) => {
     throw new HttpError(400, "bad_format", "format: json, xlsx \u0438\u043B\u0438 csv");
   return exportRows(name, rows, format);
 });
+r("GET", "/api/core/v1/me", ({ sql, ctx }) => me(sql, ctx));
+r("GET", "/api/core/v1/companies", ({ sql, ctx }) => companies(sql, ctx));
+r("GET", "/api/core/v1/locations", ({ sql, ctx }) => locations(sql, ctx));
+r("GET", "/api/core/v1/partners", ({ sql, ctx }) => partners(sql, ctx));
+r("GET", "/api/core/v1/users", ({ sql, ctx }) => users(sql, ctx));
+r("GET", "/api/core/v1/items", ({ sql, ctx, q }) => items(sql, ctx, q));
+r("GET", "/api/core/v1/items/:id/recipe", ({ sql, ctx, p }) => recipe(sql, ctx, p[0]));
+r("GET", `${W}/warehouses`, ({ sql, ctx }) => warehouses(sql, ctx));
+r("GET", `${W}/reasons`, ({ sql, ctx }) => reasons(sql, ctx));
+r("GET", `${W}/stock-rules`, ({ sql, ctx, q }) => stockRules(sql, ctx, q));
+r("GET", `${W}/docs`, ({ sql, ctx, q }) => docList(sql, ctx, q));
+r("GET", `${W}/docs/:id`, ({ sql, ctx, p }) => docGet(sql, ctx, p[0]));
+r("GET", `${W}/counts`, ({ sql, ctx, q }) => countList(sql, ctx, q));
+r("GET", `${W}/reports-meta`, async () => ({ titles: TITLES, money: [...MONEY] }));
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
 var XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -2547,6 +3420,14 @@ function exportRows(name, rows, format) {
   const stamp = new Date().toISOString().slice(0, 10);
   return format === "csv" ? file(writeCsv(table), `${name}-${stamp}.csv`) : file(writeXlsx([{ name, rows: table }]), `${name}-${stamp}.xlsx`);
 }
+var page = () => new Response(appHtml, { headers: {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-cache",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+} });
 var json = (status, data) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 var buildId = null;
 var getBuildId = () => buildId ??= Bun.file(Bun.main).bytes().then((b) => new Bun.CryptoHasher("sha256").update(b).digest("hex").slice(0, 16)).catch(() => "unknown");
@@ -2555,6 +3436,8 @@ function makeHandler(sql) {
     const url = new URL(req.url);
     if (url.pathname === "/health")
       return json(200, { ok: true, build: await getBuildId() });
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/app"))
+      return page();
     try {
       const route = routes.find(([m, re]) => m === req.method && re.test(url.pathname));
       if (!route)
@@ -2709,6 +3592,11 @@ async function runSmoke(BASE, TOKEN, log = console.log) {
   check("\u043F\u0440\u043E\u0431\u043D\u044B\u0439 \u0438\u043C\u043F\u043E\u0440\u0442 \u0448\u0430\u0431\u043B\u043E\u043D\u0430", [dry.status, dry.data?.dry_run], [200, true]);
   const xl = await fetch(BASE + `${W}/reports/write-offs?${period}&format=xlsx`, { headers: { authorization: `Bearer ${TOKEN}` } });
   check("\u0432\u044B\u0433\u0440\u0443\u0437\u043A\u0430 \u0432 Excel", xl.headers.get("content-type")?.includes("spreadsheetml"), true);
+  const pageRes = await fetch(BASE + "/");
+  const pageHtml = await pageRes.text();
+  check("\u044D\u043A\u0440\u0430\u043D\u044B \u043E\u0442\u043A\u0440\u044B\u0432\u0430\u044E\u0442\u0441\u044F", [pageRes.status, pageHtml.includes("<title>\u0421\u043A\u043B\u0430\u0434 QR ERP</title>")], [200, true]);
+  const docsList = (await call("GET", `${W}/docs?warehouse_id=${wh.id}&type=receipt`)).data;
+  check("\u0441\u043F\u0438\u0441\u043E\u043A \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u043E\u0432 \u0434\u043B\u044F \u044D\u043A\u0440\u0430\u043D\u0430", Array.isArray(docsList) && docsList.length === 1 && docsList[0].status === "posted", true);
   return fails;
 }
 

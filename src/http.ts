@@ -8,6 +8,9 @@ import * as counts from "./wh/counts";
 import * as catalog from "./wh/catalog";
 import * as reports from "./wh/reports";
 import { importFile, importTemplate } from "./core/importer";
+import * as lists from "./core/lists";
+import appHtmlRaw from "./ui/app.html" with { type: "text" };
+const appHtml = appHtmlRaw as unknown as string;
 import { writeCsv, writeXlsx } from "./core/xlsx";
 
 type Handler = (a: { sql: Sql; ctx: Ctx; body: any; p: string[]; q: URLSearchParams }) => Promise<unknown>;
@@ -55,6 +58,22 @@ r("GET", `${W}/reports/:name`, async ({ sql, ctx, p, q }) => {
   return exportRows(name, rows, format);
 });
 // импорт товаров, тех. карт и остатков из Excel или CSV
+// списки для экранов
+r("GET", "/api/core/v1/me", ({ sql, ctx }) => lists.me(sql, ctx));
+r("GET", "/api/core/v1/companies", ({ sql, ctx }) => lists.companies(sql, ctx));
+r("GET", "/api/core/v1/locations", ({ sql, ctx }) => lists.locations(sql, ctx));
+r("GET", "/api/core/v1/partners", ({ sql, ctx }) => lists.partners(sql, ctx));
+r("GET", "/api/core/v1/users", ({ sql, ctx }) => lists.users(sql, ctx));
+r("GET", "/api/core/v1/items", ({ sql, ctx, q }) => lists.items(sql, ctx, q));
+r("GET", "/api/core/v1/items/:id/recipe", ({ sql, ctx, p }) => lists.recipe(sql, ctx, p[0]));
+r("GET", `${W}/warehouses`, ({ sql, ctx }) => lists.warehouses(sql, ctx));
+r("GET", `${W}/reasons`, ({ sql, ctx }) => lists.reasons(sql, ctx));
+r("GET", `${W}/stock-rules`, ({ sql, ctx, q }) => lists.stockRules(sql, ctx, q));
+r("GET", `${W}/docs`, ({ sql, ctx, q }) => lists.docList(sql, ctx, q));
+r("GET", `${W}/docs/:id`, ({ sql, ctx, p }) => lists.docGet(sql, ctx, p[0]));
+r("GET", `${W}/counts`, ({ sql, ctx, q }) => lists.countList(sql, ctx, q));
+r("GET", `${W}/reports-meta`, async () => ({ titles: reports.TITLES, money: [...reports.MONEY] }));
+
 r("POST", "/api/core/v1/import", ({ sql, ctx, body }) => importFile(sql, ctx, body));
 r("GET", "/api/core/v1/import/template", async () => file(importTemplate(), "qr-erp-import.xlsx"));
 
@@ -75,6 +94,16 @@ function exportRows(name: string, rows: Array<Record<string, unknown>>, format: 
   return format === "csv" ? file(writeCsv(table), `${name}-${stamp}.csv`) : file(writeXlsx([{ name, rows: table }]), `${name}-${stamp}.xlsx`);
 }
 
+// Экраны: одна страница, токен хранится в браузере, все данные идут через тот же API с проверкой прав на сервере
+const page = () => new Response(appHtml, { headers: {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-cache",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+} });
+
 const json = (status: number, data: unknown) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 
@@ -88,6 +117,7 @@ export function makeHandler(sql: Sql) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if (url.pathname === "/health") return json(200, { ok: true, build: await getBuildId() });
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/app")) return page();
     try {
       const route = routes.find(([m, re]) => m === req.method && re.test(url.pathname));
       if (!route) return json(404, { error: "not_found", message: "Нет такого метода" });

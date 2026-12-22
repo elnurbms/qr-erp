@@ -1,0 +1,217 @@
+// Экраны: страница запускается в happy-dom против настоящего сервера и проходит основные сценарии,
+// как это сделал бы человек: вход, приёмка со штрихкодом, остатки, перемещение и приём, инвентаризация, отчёт, права кассира.
+import { test, expect, beforeAll, afterAll } from "bun:test";
+import { Browser } from "happy-dom";
+import { freshDb, world, stock, invariants } from "./helpers";
+import { makeHandler } from "../src/http";
+
+let sql: any, w: any, server: any, base: string;
+const browser = new Browser({ settings: { enableJavaScriptEvaluation: true, suppressInsecureJavaScriptEnvironmentWarning: true } as any });
+
+beforeAll(async () => {
+  sql = await freshDb();
+  w = await world(sql);
+  server = Bun.serve({ port: 0, fetch: makeHandler(sql) });
+  base = `http://127.0.0.1:${server.port}`;
+});
+afterAll(async () => {
+  await browser.close();
+  server.stop(true);
+  expect(await invariants(sql)).toEqual({ bad: 0, badBatch: 0, orphan: 0, posCostNeg: 0 });
+  await sql.close();
+});
+
+async function open(token?: string) {
+  const tab = browser.newPage();
+  await tab.goto(base + "/");
+  const page = new Page(tab);
+  page.win.confirm = () => true;
+  await page.idle();
+  if (token) {
+    page.doc.querySelector("input[type=password]").value = token;
+    page.doc.querySelector("form").dispatchEvent(new page.win.Event("submit", { bubbles: true, cancelable: true }));
+    await page.idle();
+  }
+  return page;
+}
+
+class Page {
+  constructor(public tab: any) {}
+  get win() { return this.tab.mainFrame.window; }
+  get doc() { return this.win.document; }
+  async idle(ms = 60) { for (let i = 0; i < 3; i++) { await this.tab.waitUntilComplete(); await Bun.sleep(ms); } }
+  text() {
+    const t = this.doc.querySelector("#app").textContent as string;
+    if (/\bnull\b|undefined|\[object |<\/?(div|h2|label|table)/.test(t)) { const m = t.match(/\bnull\b|undefined|\[object |<\/?(div|h2|label|table)/)!; throw new Error("На странице служебный текст: …" + t.slice(Math.max(0, m.index! - 120), m.index! + 60)); }
+    return t;
+  }
+  async go(hash: string) { this.win.location.hash = hash; await this.idle(); }
+  buttons(label: string) { return [...this.doc.querySelectorAll("button")].filter((b: any) => b.textContent.trim() === label); }
+  async click(label: string, i = 0) { const b = this.buttons(label)[i]; if (!b) throw new Error("Нет кнопки " + label + " в: " + this.text().slice(0, 400)); b.click(); await this.idle(); }
+  field(label: string): any {
+    const l = [...this.doc.querySelectorAll("label")].find((x: any) => x.firstChild?.textContent?.trim() === label);
+    if (!l) throw new Error("Нет поля " + label);
+    return l.querySelector("input,select,textarea");
+  }
+  async set(el: any, value: string) { el.value = value; el.dispatchEvent(new this.win.Event("input", { bubbles: true })); el.dispatchEvent(new this.win.Event("change", { bubbles: true })); await this.idle(); }
+  async pick(term: string, i = 0) {
+    const inp = [...this.doc.querySelectorAll(".pick input")][i] as any;
+    inp.value = term; inp.dispatchEvent(new this.win.Event("input", { bubbles: true }));
+    await Bun.sleep(300); await this.idle();
+    inp.dispatchEvent(new this.win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await this.idle();
+  }
+  errors() { return [...this.doc.querySelectorAll(".msg.bad")].map((m: any) => m.textContent); }
+}
+
+test("без токена — вход; неверный токен не пускает; верный пускает и запоминается", async () => {
+  const p = await open();
+  expect(p.text()).toContain("Войдите с токеном доступа");
+  p.doc.querySelector("input[type=password]").value = "wrong";
+  p.doc.querySelector("form").dispatchEvent(new p.win.Event("submit", { bubbles: true, cancelable: true }));
+  await p.idle();
+  expect(p.text()).toContain("Неверный токен");
+  p.doc.querySelector("input[type=password]").value = w.t.token;
+  p.doc.querySelector("form").dispatchEvent(new p.win.Event("submit", { bubbles: true, cancelable: true }));
+  await p.idle();
+  expect(p.text()).toContain("Склад · Тестовая группа");
+  expect(p.win.localStorage.getItem("qrerp_token")).toBe(w.t.token);
+  expect(p.text()).toContain("На складе пока ничего нет");
+});
+
+test("приёмка: поиск, штрихкод ящика, упаковка, цена, проведение; остатки на экране", async () => {
+  const p = await open(w.t.token);
+  await p.go("#newdoc/receipt");
+  expect(p.text()).toContain("Новый документ: Приёмка");
+  await p.set(p.field("Склад"), w.wh.id);
+  await p.set(p.field("Поставщик"), w.sup.id);
+  await p.pick("разлив");                     // поиск по названию
+  await p.pick("14690000000019");             // штрихкод ящика Efes
+  const lines = [...p.doc.querySelectorAll(".lines .ln")];
+  expect(lines.length).toBe(2);
+  expect(lines[1].textContent).toContain("Efes 0,5 бут.");
+  expect((lines[1].querySelectorAll("select")[0] as any).selectedOptions[0].textContent).toContain("Ящик 20");
+  // без цены не проводится
+  await p.click("Провести");
+  expect(p.errors().join()).toContain("Укажите цену для «Пиво разливное»");
+  const [q0, pr0] = [...lines[0].querySelectorAll("input")] as any[];
+  await p.set(q0, "60"); await p.set(pr0, "3,00");
+  const [q1, pr1] = [...lines[1].querySelectorAll("input")] as any[];
+  await p.set(q1, "2"); await p.set(pr1, "24.00");
+  expect(p.text()).toContain("Сумма: 228,00 ₼");
+  await p.click("Провести");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toMatch(/Приёмка №\d+/);
+  expect(p.text()).toContain("Проведён");
+  expect(await stock(sql, w.wh.id, "beer-keg")).toEqual({ qty: "60.000", cost: 18000 });
+  expect(await stock(sql, w.wh.id, "efes-05")).toEqual({ qty: "40.000", cost: 4800 });
+  await p.go("#stock");
+  await p.set(p.field("Склад"), w.wh.id);
+  expect(p.text()).toContain("Пиво разливное");
+  expect(p.text()).toContain("228,00 ₼");
+});
+
+test("перемещение и приём с недостачей", async () => {
+  const p = await open(w.t.token);
+  await p.go("#newdoc/transfer");
+  await p.set(p.field("Откуда"), w.wh.id);
+  await p.set(p.field("Куда"), w.wh2.id);
+  await p.pick("beer-keg");
+  await p.set(p.doc.querySelector(".lines .ln input"), "10");
+  await p.click("Провести");
+  expect(p.text()).toContain("Перемещение №");
+  const c = await open(w.cashier.token);       // кассир принимает
+  await c.go(p.win.location.hash);
+  const inp = c.doc.querySelector("td.n input");
+  await c.set(inp, "9.5");
+  await c.click("Принять на склад");
+  expect(c.errors()).toEqual([]);
+  expect(await stock(sql, w.wh2.id, "beer-keg")).toEqual({ qty: "9.500", cost: 2850 });
+  expect(c.text()).not.toContain("Принять на склад");
+});
+
+test("кассир: нет справочников, загрузки и себестоимости; списание не создаёт", async () => {
+  const c = await open(w.cashier.token);
+  const nav = c.doc.querySelector("nav").textContent;
+  expect(nav).toContain("Остатки");
+  expect(nav).not.toContain("Справочники");
+  expect(nav).not.toContain("Загрузка");
+  expect(nav).not.toContain("Сотрудники");
+  await c.set(c.field("Склад"), w.wh.id);
+  expect(c.text()).toContain("Пиво разливное");
+  expect(c.text()).not.toContain("Себестоимость");
+  await c.go("#docs");
+  expect(c.buttons("Списание").length).toBe(0);
+});
+
+test("списание: черновик кладовщиком нельзя провести без причины; управляющий проводит", async () => {
+  const m = await open(w.manager.token);
+  await m.go("#newdoc/write_off");
+  await m.set(m.field("Склад"), w.wh.id);
+  await m.pick("beer-keg");
+  await m.click("Провести");
+  expect(m.errors().join()).toContain("Выберите причину списания");
+  await m.set(m.field("Причина"), "foam");
+  await m.set(m.doc.querySelector(".lines .ln input"), "0,5");
+  await m.click("Провести");
+  expect(m.errors()).toEqual([]);
+  expect(await stock(sql, w.wh.id, "beer-keg")).toEqual({ qty: "49.500", cost: 14850 });
+  await m.click("Отменить документ");
+  expect(m.text()).toContain("Отменён");
+  expect(await stock(sql, w.wh.id, "beer-keg")).toEqual({ qty: "50.000", cost: 15000 });
+});
+
+test("инвентаризация: подсчёт по частям, разница, завершение", async () => {
+  const p = await open(w.t.token);
+  await p.go("#counts");
+  await p.set(p.field("Склад"), w.wh.id);
+  await p.click("Начать");
+  expect(p.text()).toContain("Пока ничего не посчитано");
+  await p.pick("efes");
+  await p.set(p.doc.querySelector("td.n input"), "38");
+  await p.click("Сохранить подсчёт");
+  expect(p.text()).toContain("По учёту");
+  expect(p.text()).toContain("-2");
+  await p.click("Завершить инвентаризацию");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("Завершена");
+  expect(await stock(sql, w.wh.id, "efes-05")).toEqual({ qty: "38.000", cost: 4560 });
+});
+
+test("отчёты: итоги инвентаризаций за месяц и карточка товара из остатков", async () => {
+  const p = await open(w.t.token);
+  await p.go("#reports/count-results");
+  expect(p.text()).toContain("Недостача");
+  expect(p.text()).toContain("2,40 ₼");
+  await p.go("#reports/item-card?item=efes-05&warehouse_id=" + w.wh.id);
+  expect(p.text()).toContain("Приёмка");
+  expect(p.text()).toContain("Итог инвентаризации");
+});
+
+test("справочники: новый товар с упаковкой; сотрудник с токеном показывается один раз", async () => {
+  const p = await open(w.t.token);
+  await p.go("#catalog/items");
+  await p.set(p.field("Код"), "chips");
+  await p.set(p.field("Название"), "Чипсы <b>острые</b>");
+  await p.set(p.field("Упаковка"), "Коробка");
+  await p.set(p.field("Сколько в упаковке"), "24");
+  await p.click("Добавить товар");
+  expect(p.errors()).toEqual([]);
+  expect(p.text()).toContain("Чипсы <b>острые</b>");           // показано как текст
+  expect(p.doc.querySelector("main b")).toBeNull();             // а не как разметка
+  await p.go("#users");
+  await p.set(p.field("Имя"), "Новый кассир");
+  await p.click("Добавить и получить токен");
+  const tok = p.doc.querySelector("input[readonly]").value;
+  expect(tok.length).toBeGreaterThan(30);
+  const n = await open(tok);
+  expect(n.text()).toContain("Новый кассир · Кассир");
+});
+
+test("выход забывает токен", async () => {
+  const p = await open(w.t.token);
+  const a = [...p.doc.querySelectorAll("a")].find((x: any) => x.textContent === "Выйти") as any;
+  a.click(); await p.idle();
+  expect(p.win.localStorage.getItem("qrerp_token")).toBeNull();
+  expect(p.text()).toContain("Войдите с токеном доступа");
+});
